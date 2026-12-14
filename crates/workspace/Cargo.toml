@@ -1,0 +1,11 @@
+[package]
+name = "editor-workspace"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+editor-core.workspace = true
+ignore = "0.4"
+tempfile = "3"
+dunce = "1"

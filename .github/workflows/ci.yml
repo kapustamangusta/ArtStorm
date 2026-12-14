@@ -1,0 +1,77 @@
+name: CI and packages
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, rust-src, rust-analyzer
+      - run: cargo fmt --all -- --check
+      - run: cargo test --workspace --locked
+      - run: cargo test --locked -p editor-language rust_analyzer_serves_definition_completion_and_diagnostics -- --ignored
+      - name: Build standalone executable
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked
+      - name: Build installer
+        shell: pwsh
+        run: |
+          choco install nsis --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./packaging/windows.ps1 -MakeNsis "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+      - name: Smoke-test installation and removal
+        shell: pwsh
+        run: |
+          $setup = (Get-Item dist/ArtStorm-0.1.0-x64-setup.exe).FullName
+          if ((Start-Process -FilePath $setup -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru).ExitCode -ne 0) {
+            throw 'Installation failed'
+          }
+          $install = Join-Path $env:LOCALAPPDATA 'Programs\ArtStorm'
+          $versionLog = Join-Path $env:RUNNER_TEMP 'artstorm-version.txt'
+          $app = Start-Process -FilePath "$install\artstorm.exe" -ArgumentList '--version' -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput $versionLog
+          if ($app.ExitCode -ne 0 -or (Get-Content -Raw -LiteralPath $versionLog).Trim() -ne 'ArtStorm 0.1.0') {
+            throw 'Installed executable did not report its version'
+          }
+          if ((Start-Process -FilePath "$install\Uninstall.exe" -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru).ExitCode -ne 0) {
+            throw 'Uninstallation failed'
+          }
+          if (Test-Path "$install\artstorm.exe") { throw 'Executable left after uninstall' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: artstorm-windows-x64
+          path: dist/*-setup.exe
+          if-no-files-found: error
+
+  ubuntu:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-src, rust-analyzer
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang libclang-dev pkg-config dpkg-dev +            libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-dev +            libwayland-dev wayland-protocols libx11-xcb-dev libxcb1-dev libxcb-render0-dev +            libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev mesa-vulkan-drivers +            libegl1-mesa-dev libgl-dev
+      - run: cargo test --workspace --locked
+      - run: cargo test --locked -p editor-language rust_analyzer_serves_definition_completion_and_diagnostics -- --ignored
+      - run: cargo build --release --locked
+      - run: bash packaging/ubuntu.sh
+      - name: Smoke-test installation and removal
+        run: |
+          sudo apt-get install -y ./dist/artstorm_0.1.0_amd64.deb
+          test "$(artstorm --version)" = "ArtStorm 0.1.0"
+          sudo apt-get remove -y artstorm
+          test ! -e /usr/bin/artstorm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: artstorm-ubuntu-amd64
+          path: dist/*.deb
+          if-no-files-found: error

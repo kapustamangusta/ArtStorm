@@ -1,0 +1,202 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod editor;
+mod project;
+mod ui;
+
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+use editor_core::Document;
+use editor_language::{Highlight, RustSyntax, lsp};
+use editor_workspace::{FileIndex, OpenFile};
+use gpui::{
+    App, AppContext, Bounds, Context, FocusHandle, Task, WindowBounds, WindowOptions, px, size,
+};
+
+use editor::{EditorLayout, Viewport};
+use project::{Folder, TreeRow};
+
+struct Tab {
+    id: u64,
+    file: OpenFile,
+    uri: Option<String>,
+    viewport: Viewport,
+    saving: bool,
+    syntax: Arc<Mutex<Option<RustSyntax>>>,
+    analysis: Option<Task<()>>,
+    highlights: Vec<Highlight>,
+    highlight_version: Option<u64>,
+    diagnostics: Vec<lsp::Diagnostic>,
+}
+
+struct Picker {
+    query: Document,
+    results: Vec<PathBuf>,
+    selected: usize,
+    task: Option<Task<()>>,
+}
+
+struct Suggestions {
+    items: Vec<lsp::Completion>,
+    selected: usize,
+}
+
+struct ArtStorm {
+    focus: FocusHandle,
+    tabs: Vec<Tab>,
+    active: Option<usize>,
+    next_tab_id: u64,
+    open_generation: u64,
+    root: Option<PathBuf>,
+    index: Option<Arc<FileIndex>>,
+    root_generation: u64,
+    tree: Folder,
+    tree_rows: Vec<TreeRow>,
+    expanded: HashSet<PathBuf>,
+    picker: Option<Picker>,
+    suggestions: Option<Suggestions>,
+    language: Option<lsp::Client>,
+    lsp_generation: u64,
+    lsp_root: Option<PathBuf>,
+    encoding: Option<lsp::Encoding>,
+    language_status: String,
+    message: String,
+    show_diagnostics: bool,
+    closing: bool,
+    dark: bool,
+    font_size: f32,
+    editor_layout: Option<EditorLayout>,
+    picker_layout: Option<EditorLayout>,
+    dragging: bool,
+    trace_input: bool,
+    edit_started: Option<(u64, std::time::Instant)>,
+}
+
+impl ArtStorm {
+    fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            tabs: Vec::new(),
+            active: None,
+            next_tab_id: 0,
+            open_generation: 0,
+            root: None,
+            index: None,
+            root_generation: 0,
+            tree: Folder::default(),
+            tree_rows: Vec::new(),
+            expanded: HashSet::new(),
+            picker: None,
+            suggestions: None,
+            language: None,
+            lsp_generation: 0,
+            lsp_root: None,
+            encoding: None,
+            language_status: String::new(),
+            message: String::new(),
+            show_diagnostics: false,
+            closing: false,
+            dark: true,
+            font_size: 14.0,
+            editor_layout: None,
+            picker_layout: None,
+            dragging: false,
+            trace_input: std::env::var_os("ARTSTORM_TRACE_INPUT").is_some(),
+            edit_started: None,
+        }
+    }
+
+    fn tab(&self) -> Option<&Tab> {
+        self.active.and_then(|index| self.tabs.get(index))
+    }
+
+    fn tab_mut(&mut self) -> Option<&mut Tab> {
+        self.active.and_then(|index| self.tabs.get_mut(index))
+    }
+
+    fn input(&self) -> Option<&Document> {
+        if let Some(picker) = &self.picker {
+            Some(&picker.query)
+        } else {
+            self.tab().map(|tab| &tab.file.document)
+        }
+    }
+
+    fn input_mut(&mut self) -> Option<&mut Document> {
+        if let Some(picker) = &mut self.picker {
+            Some(&mut picker.query)
+        } else {
+            self.active
+                .and_then(|index| self.tabs.get_mut(index))
+                .map(|tab| &mut tab.file.document)
+        }
+    }
+}
+
+fn main() {
+    let mut arguments = std::env::args_os().skip(1);
+    let first = arguments.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("--version")) {
+        println!("ArtStorm {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--measure-open")) {
+        if let Some(path) = arguments.next() {
+            let start = std::time::Instant::now();
+            match OpenFile::load(&PathBuf::from(path)) {
+                Ok(file) => println!(
+                    "{} lines, {} UTF-8 bytes, {:.2} ms",
+                    file.document.line_count(),
+                    file.document.len(),
+                    start.elapsed().as_secs_f64() * 1000.0
+                ),
+                Err(error) => {
+                    eprintln!("{error:#}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            eprintln!("Usage: artstorm --measure-open FILE");
+            std::process::exit(2);
+        }
+        return;
+    }
+    let initial = first.map(PathBuf::from);
+    gpui_platform::application().run(move |cx: &mut App| {
+        editor::bind_keys(cx);
+        let bounds = Bounds::centered(None, size(px(1200.), px(790.)), cx);
+        let result = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            move |window, cx| {
+                window.set_window_title("ArtStorm");
+                let view = cx.new(|cx| ArtStorm::new(cx));
+                let weak = view.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    weak.update(cx, |view, cx| view.can_close_window(window, cx))
+                        .unwrap_or(true)
+                });
+                view.update(cx, |view, cx| {
+                    view.focus.focus(window, cx);
+                    if let Some(path) = initial {
+                        view.open_initial(path, window, cx);
+                    }
+                });
+                view
+            },
+        );
+        match result {
+            Ok(_) => cx.activate(true),
+            Err(error) => {
+                eprintln!("ArtStorm: {error:#}");
+                cx.quit();
+            }
+        }
+    });
+}

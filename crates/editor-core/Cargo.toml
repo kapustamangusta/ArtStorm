@@ -1,0 +1,8 @@
+[package]
+name = "editor-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ropey.workspace = true
+unicode-segmentation.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "artstorm"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+editor-core.workspace = true
+editor-workspace.workspace = true
+editor-language.workspace = true
+gpui = { package = "gpui-pre", version = "=0.3.9", default-features = false }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.9", default-features = false, features = ["wayland", "x11"] }
+unicode-segmentation.workspace = true

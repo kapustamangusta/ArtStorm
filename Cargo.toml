@@ -1,0 +1,16 @@
+[workspace]
+members = ["crates/editor-core", "crates/workspace", "crates/language", "crates/app"]
+default-members = ["crates/app"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+anyhow = "1"
+ropey = { version = "1.6", default-features = false, features = ["simd"] }
+unicode-segmentation = "1.12"
+editor-core = { path = "crates/editor-core" }
+editor-workspace = { path = "crates/workspace" }
+editor-language = { path = "crates/language" }

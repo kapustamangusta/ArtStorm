@@ -1,0 +1,1105 @@
+use std::ops::Range;
+
+use editor_core::{Document, Selection};
+use editor_language::{Highlight, lsp};
+use editor_workspace::normalize;
+use gpui::{
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Div, ElementInputHandler,
+    EntityInputHandler, Font, Hsla, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, ScrollWheelEvent, ShapedLine, TextAlign, TextRun, UTF16Selection,
+    Window, canvas, div, fill, font, point, prelude::*, px, size,
+};
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::{ArtStorm, ui::Palette};
+
+#[derive(Default)]
+pub(crate) struct Viewport {
+    y: f32,
+    x: f32,
+    desired_column: Option<usize>,
+    reveal: bool,
+}
+
+pub(crate) struct EditorLayout {
+    bounds: Bounds<Pixels>,
+    text_left: Pixels,
+    x: f32,
+    y: f32,
+    row_height: Pixels,
+    rows: Vec<Row>,
+    version: u64,
+    tab_id: Option<u64>,
+}
+
+struct Row {
+    line: usize,
+    start: usize,
+    source_len: usize,
+    tabs: Vec<(usize, usize)>,
+    shaped: ShapedLine,
+    number: Option<ShapedLine>,
+    selection: Option<(Pixels, Pixels)>,
+    marks: Vec<(Pixels, Pixels, Hsla)>,
+}
+
+impl Row {
+    fn x_at(&self, byte: usize) -> Pixels {
+        let offset = byte.saturating_sub(self.start).min(self.source_len);
+        self.shaped.x_for_index(display_offset(&self.tabs, offset))
+    }
+
+    fn byte_at(&self, x: Pixels) -> usize {
+        let display = self.shaped.closest_index_for_x(x);
+        let mut extra = 0;
+        for &(source, width) in &self.tabs {
+            let start = source + extra;
+            if display < start {
+                break;
+            }
+            if display < start + width {
+                return self.start + source + usize::from((display - start) * 2 >= width);
+            }
+            extra += width - 1;
+        }
+        self.start + display.saturating_sub(extra).min(self.source_len)
+    }
+}
+
+impl EditorLayout {
+    fn origin(&self, line: usize) -> Point<Pixels> {
+        point(
+            self.text_left - px(self.x),
+            self.bounds.top() + self.row_height * line as f32 - px(self.y),
+        )
+    }
+
+    fn bounds_for(&self, document: &Document, range: Range<usize>) -> Option<Bounds<Pixels>> {
+        let row = self
+            .rows
+            .iter()
+            .find(|row| row.line == document.line_at(range.start))?;
+        let origin = self.origin(row.line);
+        let first = row.x_at(range.start);
+        let last = row.x_at(range.end);
+        Some(Bounds::new(
+            point(origin.x + first.min(last), origin.y),
+            size((last - first).abs().max(px(1.0)), self.row_height),
+        ))
+    }
+
+    fn index_at(&self, point: Point<Pixels>) -> Option<usize> {
+        let local = f32::from(point.y - self.bounds.top()) + self.y;
+        let line = ((local / f32::from(self.row_height)).floor().max(0.0) as usize)
+            .clamp(self.rows.first()?.line, self.rows.last()?.line);
+        let row = self.rows.iter().find(|row| row.line == line)?;
+        Some(row.byte_at(point.x - self.origin(line).x))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Motion {
+    Left,
+    Right,
+    Home,
+    End,
+    Start,
+    Finish,
+    Lines(isize),
+    Page(isize),
+}
+
+#[derive(Clone, Copy)]
+enum Command {
+    Move(Motion, bool),
+    Backspace,
+    Delete,
+    SelectAll,
+    Cut,
+    Copy,
+    Paste,
+    Undo,
+    Redo,
+    Enter,
+    Tab,
+    Escape,
+    Save,
+    OpenFile,
+    OpenFolder,
+    CloseTab,
+    NextTab,
+    PreviousTab,
+    Picker,
+    Index,
+    Definition,
+    Complete,
+    Diagnostics,
+    Theme,
+    Zoom(f32),
+    ResetZoom,
+}
+
+macro_rules! commands {
+    ($( $action:ident => [$($key:literal),+] => $command:expr ),+ $(,)?) => {
+        gpui::actions!(artstorm, [$($action),+]);
+
+        pub(crate) fn bind_keys(cx: &mut App) {
+            cx.bind_keys([
+                $($(KeyBinding::new($key, $action, Some("ArtStorm")),)+)+
+            ]);
+        }
+
+        pub(crate) fn listen(root: Div, cx: &mut Context<ArtStorm>) -> Div {
+            root
+                $(.on_action(cx.listener(|view, _: &$action, window, cx| {
+                    view.command($command, window, cx);
+                })))+
+        }
+    };
+}
+
+commands! {
+    Left => ["left"] => Command::Move(Motion::Left, false),
+    Right => ["right"] => Command::Move(Motion::Right, false),
+    Up => ["up"] => Command::Move(Motion::Lines(-1), false),
+    Down => ["down"] => Command::Move(Motion::Lines(1), false),
+    Home => ["home"] => Command::Move(Motion::Home, false),
+    End => ["end"] => Command::Move(Motion::End, false),
+    FileStart => ["ctrl-home"] => Command::Move(Motion::Start, false),
+    FileEnd => ["ctrl-end"] => Command::Move(Motion::Finish, false),
+    PageUp => ["pageup"] => Command::Move(Motion::Page(-1), false),
+    PageDown => ["pagedown"] => Command::Move(Motion::Page(1), false),
+    SelectLeft => ["shift-left"] => Command::Move(Motion::Left, true),
+    SelectRight => ["shift-right"] => Command::Move(Motion::Right, true),
+    SelectUp => ["shift-up"] => Command::Move(Motion::Lines(-1), true),
+    SelectDown => ["shift-down"] => Command::Move(Motion::Lines(1), true),
+    SelectHome => ["shift-home"] => Command::Move(Motion::Home, true),
+    SelectEnd => ["shift-end"] => Command::Move(Motion::End, true),
+    SelectFileStart => ["ctrl-shift-home"] => Command::Move(Motion::Start, true),
+    SelectFileEnd => ["ctrl-shift-end"] => Command::Move(Motion::Finish, true),
+    SelectPageUp => ["shift-pageup"] => Command::Move(Motion::Page(-1), true),
+    SelectPageDown => ["shift-pagedown"] => Command::Move(Motion::Page(1), true),
+    Backspace => ["backspace"] => Command::Backspace,
+    Delete => ["delete"] => Command::Delete,
+    SelectAll => ["ctrl-a"] => Command::SelectAll,
+    Cut => ["ctrl-x"] => Command::Cut,
+    Copy => ["ctrl-c"] => Command::Copy,
+    Paste => ["ctrl-v"] => Command::Paste,
+    Undo => ["ctrl-z"] => Command::Undo,
+    Redo => ["ctrl-y", "ctrl-shift-z"] => Command::Redo,
+    Enter => ["enter"] => Command::Enter,
+    TabKey => ["tab"] => Command::Tab,
+    Escape => ["escape"] => Command::Escape,
+    Save => ["ctrl-s"] => Command::Save,
+    OpenFile => ["ctrl-o"] => Command::OpenFile,
+    OpenFolder => ["ctrl-shift-o"] => Command::OpenFolder,
+    CloseTab => ["ctrl-w"] => Command::CloseTab,
+    NextTab => ["ctrl-tab"] => Command::NextTab,
+    PreviousTab => ["ctrl-shift-tab"] => Command::PreviousTab,
+    Picker => ["ctrl-p"] => Command::Picker,
+    Refresh => ["f5"] => Command::Index,
+    Definition => ["f12"] => Command::Definition,
+    Completion => ["ctrl-space"] => Command::Complete,
+    Diagnostics => ["ctrl-shift-m"] => Command::Diagnostics,
+    Theme => ["ctrl-shift-t"] => Command::Theme,
+    ZoomIn => ["ctrl-=", "ctrl-+"] => Command::Zoom(1.0),
+    ZoomOut => ["ctrl--"] => Command::Zoom(-1.0),
+    ResetZoom => ["ctrl-0"] => Command::ResetZoom,
+}
+
+impl ArtStorm {
+    fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        match command {
+            Command::Move(Motion::Lines(direction), false)
+                if self.picker.is_some() || self.suggestions.is_some() =>
+            {
+                if let Some(picker) = &mut self.picker {
+                    picker.selected =
+                        shift_choice(picker.selected, picker.results.len(), direction);
+                } else if let Some(suggestions) = &mut self.suggestions {
+                    suggestions.selected =
+                        shift_choice(suggestions.selected, suggestions.items.len(), direction);
+                }
+                cx.notify();
+            }
+            Command::Move(motion, extend) => self.move_caret(motion, extend, cx),
+            Command::Backspace | Command::Delete => {
+                if let Some(document) = self.input_mut() {
+                    let selection = document.selection();
+                    let mut range = selection.range();
+                    if range.is_empty() {
+                        if matches!(command, Command::Backspace) {
+                            range.start = document.previous_grapheme(selection.head);
+                        } else {
+                            range.end = document.next_grapheme(selection.head);
+                        }
+                    }
+                    if !range.is_empty() {
+                        document.replace(range, "");
+                        self.changed(window, cx);
+                    }
+                }
+            }
+            Command::SelectAll => {
+                if let Some(document) = self.input_mut() {
+                    document.commit_composition();
+                    document.select(Selection {
+                        anchor: 0,
+                        head: document.len(),
+                    });
+                    self.selection_changed(cx);
+                }
+            }
+            Command::Cut | Command::Copy => {
+                if let Some(document) = self.input_mut() {
+                    document.commit_composition();
+                    let range = document.selection().range();
+                    if !range.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(
+                            document.slice(range.clone()),
+                        ));
+                        if matches!(command, Command::Cut) {
+                            document.replace(range, "");
+                            self.changed(window, cx);
+                        }
+                    }
+                }
+            }
+            Command::Paste => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.replace_text_in_range(None, &text, window, cx);
+                }
+            }
+            Command::Undo | Command::Redo => {
+                if let Some(document) = self.input_mut() {
+                    let version = document.version();
+                    if matches!(command, Command::Undo) {
+                        document.undo()
+                    } else {
+                        document.redo()
+                    }
+                    if version != document.version() {
+                        self.changed(window, cx)
+                    }
+                }
+            }
+            Command::Enter | Command::Tab => {
+                if let Some(picker) = &self.picker {
+                    self.open_picker_result(picker.selected, window, cx);
+                } else if let Some(suggestions) = &self.suggestions {
+                    self.accept_completion(suggestions.selected, window, cx);
+                } else {
+                    let text = if matches!(command, Command::Enter) {
+                        "\n"
+                    } else {
+                        "\t"
+                    };
+                    self.replace_text_in_range(None, text, window, cx);
+                }
+            }
+            Command::Escape => {
+                self.picker = None;
+                self.suggestions = None;
+                cx.notify();
+            }
+            Command::Save => self.save_active(window, cx),
+            Command::OpenFile => self.choose_path(false, window, cx),
+            Command::OpenFolder => self.choose_path(true, window, cx),
+            Command::CloseTab => {
+                if self.picker.take().is_some() {
+                    cx.notify();
+                } else if let Some(index) = self.active {
+                    self.close_tab(index, window, cx);
+                }
+            }
+            Command::NextTab | Command::PreviousTab => {
+                if let Some(index) = self.active {
+                    let count = self.tabs.len();
+                    let offset = if matches!(command, Command::NextTab) {
+                        1
+                    } else {
+                        count - 1
+                    };
+                    self.select_tab((index + offset) % count, window, cx);
+                }
+            }
+            Command::Picker => self.open_picker(window, cx),
+            Command::Index => self.refresh_index(window, cx),
+            Command::Definition if self.picker.is_none() => {
+                self.language_request(lsp::Request::Definition, cx)
+            }
+            Command::Complete if self.picker.is_none() => {
+                self.language_request(lsp::Request::Completion, cx)
+            }
+            Command::Definition | Command::Complete => {}
+            Command::Diagnostics => self.toggle_diagnostics(cx),
+            Command::Theme => self.toggle_theme(cx),
+            Command::Zoom(amount) => self.zoom(amount, cx),
+            Command::ResetZoom => self.zoom(14.0 - self.font_size, cx),
+        }
+    }
+
+    pub fn zoom(&mut self, amount: f32, cx: &mut Context<Self>) {
+        let old_height = self.font_size + 8.0;
+        self.font_size = (self.font_size + amount).clamp(9.0, 32.0);
+        let ratio = (self.font_size + 8.0) / old_height;
+        for tab in &mut self.tabs {
+            tab.viewport.y *= ratio;
+        }
+        if let Some(tab) = self.tab_mut() {
+            tab.viewport.reveal = true;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.dark = !self.dark;
+        cx.notify();
+    }
+
+    pub fn toggle_diagnostics(&mut self, cx: &mut Context<Self>) {
+        self.show_diagnostics = !self.show_diagnostics;
+        cx.notify();
+    }
+
+    fn move_caret(&mut self, motion: Motion, extend: bool, cx: &mut Context<Self>) {
+        let desired = self.tab().and_then(|tab| tab.viewport.desired_column);
+        let page = self.editor_layout.as_ref().map_or(20, |layout| {
+            (f32::from(layout.bounds.size.height) / f32::from(layout.row_height))
+                .floor()
+                .max(1.0) as isize
+        });
+        let Some(document) = self.input_mut() else {
+            return;
+        };
+        document.commit_composition();
+        let Selection { anchor, head } = document.selection();
+        let line = document.line_at(head);
+        let mut next_column = None;
+        let byte = match motion {
+            Motion::Left if !extend && anchor != head => anchor.min(head),
+            Motion::Right if !extend && anchor != head => anchor.max(head),
+            Motion::Left => document.previous_grapheme(head),
+            Motion::Right => document.next_grapheme(head),
+            Motion::Home => document.line_start(line),
+            Motion::End => document.line_start(line) + document.line(line).len(),
+            Motion::Start => 0,
+            Motion::Finish => document.len(),
+            Motion::Lines(direction) | Motion::Page(direction) => {
+                let step = if matches!(motion, Motion::Page(_)) {
+                    direction * page
+                } else {
+                    direction
+                };
+                let target = line
+                    .saturating_add_signed(step)
+                    .min(document.line_count() - 1);
+                let column = desired.unwrap_or_else(|| {
+                    document
+                        .slice(document.line_start(line)..head)
+                        .graphemes(true)
+                        .count()
+                });
+                next_column = Some(column);
+                let text = document.line(target);
+                let offset = text
+                    .grapheme_indices(true)
+                    .nth(column)
+                    .map_or(text.len(), |(offset, _)| offset);
+                document.line_start(target) + offset
+            }
+        };
+        document.select(Selection {
+            anchor: if extend { anchor } else { byte },
+            head: byte,
+        });
+        self.selection_changed(cx);
+        if let Some(tab) = self.tab_mut() {
+            tab.viewport.desired_column = next_column;
+        }
+    }
+
+    pub fn jump_to(&mut self, byte: usize, _window: &Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tab_mut() {
+            tab.file.document.commit_composition();
+            tab.file.document.select(Selection::caret(byte));
+            self.selection_changed(cx);
+        }
+    }
+
+    fn selection_changed(&mut self, cx: &mut Context<Self>) {
+        self.suggestions = None;
+        if let Some(tab) = self.tab_mut() {
+            tab.viewport.reveal = true;
+            tab.viewport.desired_column = None;
+        }
+        cx.notify();
+    }
+
+    pub fn changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.selection_changed(cx);
+        if self.picker.is_some() {
+            self.search_picker(window, cx);
+        } else if let Some(tab) = self.tab_mut() {
+            tab.diagnostics.clear();
+            let id = tab.id;
+            if self.trace_input {
+                self.edit_started
+                    .get_or_insert((id, std::time::Instant::now()));
+            }
+            self.schedule_analysis(id, window, cx);
+        }
+    }
+
+    fn valid_layout(&self) -> Option<&EditorLayout> {
+        if let Some(picker) = &self.picker {
+            self.picker_layout
+                .as_ref()
+                .filter(|layout| layout.version == picker.query.version())
+        } else {
+            let tab = self.tab()?;
+            self.editor_layout.as_ref().filter(|layout| {
+                layout.version == tab.file.document.version() && layout.tab_id == Some(tab.id)
+            })
+        }
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        self.dragging = true;
+        self.pointer_select(event.position, event.modifiers.shift, event.click_count, cx);
+    }
+
+    fn mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.dragging && event.pressed_button == Some(MouseButton::Left) {
+            self.pointer_select(event.position, true, 1, cx);
+        }
+    }
+
+    fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.dragging = false;
+    }
+
+    fn pointer_select(
+        &mut self,
+        point: Point<Pixels>,
+        extend: bool,
+        clicks: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(byte) = self
+            .valid_layout()
+            .and_then(|layout| layout.index_at(point))
+        else {
+            return;
+        };
+        let Some(document) = self.input_mut() else {
+            return;
+        };
+        document.commit_composition();
+        let line = document.line_at(byte);
+        let start = document.line_start(line);
+        let selection = if extend {
+            Selection {
+                anchor: document.selection().anchor,
+                head: byte,
+            }
+        } else if clicks >= 3 {
+            Selection {
+                anchor: start,
+                head: document.line_start(line + 1),
+            }
+        } else if clicks == 2 {
+            let line_text = document.line(line);
+            line_text
+                .split_word_bound_indices()
+                .find(|(offset, text)| start + offset <= byte && byte < start + offset + text.len())
+                .map_or(Selection::caret(byte), |(offset, text)| Selection {
+                    anchor: start + offset,
+                    head: start + offset + text.len(),
+                })
+        } else {
+            Selection::caret(byte)
+        };
+        document.select(selection);
+        self.selection_changed(cx);
+    }
+
+    fn scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let height = self.font_size + 8.0;
+        let visible_height = self
+            .editor_layout
+            .as_ref()
+            .map_or(0.0, |layout| f32::from(layout.bounds.size.height));
+        let delta = event.delta.pixel_delta(px(height));
+        if let Some(tab) = self.tab_mut() {
+            if event.modifiers.shift {
+                tab.viewport.x = (tab.viewport.x - f32::from(delta.x + delta.y)).max(0.0);
+            } else {
+                tab.viewport.x = (tab.viewport.x - f32::from(delta.x)).max(0.0);
+                let max_y =
+                    (height * tab.file.document.line_count() as f32 - visible_height).max(0.0);
+                tab.viewport.y = (tab.viewport.y - f32::from(delta.y)).clamp(0.0, max_y);
+            }
+            tab.viewport.reveal = false;
+            cx.notify();
+        }
+    }
+
+    pub fn canvas(&self, picker: bool, cx: &Context<Self>) -> Div {
+        let view = cx.entity();
+        let paint_view = view.clone();
+        let theme = Palette::new(self.dark);
+        let focus = self.focus.clone();
+        let input_active = (picker == self.picker.is_some()) && self.input().is_some();
+        let input = canvas(
+            move |bounds, window, cx| {
+                view.update(cx, |view, _| {
+                    view.prepare_layout(picker, bounds, window, theme)
+                })
+            },
+            move |bounds, layout, window, cx| {
+                if input_active {
+                    window.handle_input(
+                        &focus,
+                        ElementInputHandler::new(bounds, paint_view.clone()),
+                        cx,
+                    );
+                }
+                if let Some((layout, caret)) = layout {
+                    paint_layout(
+                        &layout,
+                        caret,
+                        theme,
+                        input_active && focus.is_focused(window),
+                        window,
+                        cx,
+                    );
+                    paint_view.update(cx, |view, _| {
+                        if picker {
+                            view.picker_layout = Some(layout)
+                        } else {
+                            if view
+                                .edit_started
+                                .is_some_and(|(tab_id, _)| layout.tab_id == Some(tab_id))
+                                && let Some((_, started)) = view.edit_started.take()
+                            {
+                                eprintln!(
+                                    "edit to paint: {:.2} ms",
+                                    started.elapsed().as_secs_f64() * 1000.0
+                                );
+                            }
+                            view.editor_layout = Some(layout)
+                        }
+                    });
+                }
+            },
+        )
+        .size_full();
+        let mut panel = div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .cursor(CursorStyle::IBeam)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
+            .child(input);
+        if !picker {
+            panel = panel.on_scroll_wheel(cx.listener(Self::scroll));
+        }
+        panel
+    }
+
+    fn prepare_layout(
+        &mut self,
+        picker: bool,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        theme: Palette,
+    ) -> Option<(EditorLayout, usize)> {
+        let font_size = if picker { 14.0 } else { self.font_size };
+        let row_height = if picker {
+            bounds.size.height.max(px(24.0))
+        } else {
+            px(font_size + 8.0)
+        };
+        let encoding = self.encoding.unwrap_or_default();
+        let mut picker_viewport = Viewport {
+            reveal: true,
+            ..Default::default()
+        };
+        let (document, tab_id, viewport, highlights, diagnostics) = if picker {
+            (
+                &self.picker.as_ref()?.query,
+                None,
+                &mut picker_viewport,
+                &[][..],
+                &[][..],
+            )
+        } else {
+            let tab = self.tab_mut()?;
+            let text = &tab.file.document;
+            let spans = if tab.highlight_version == Some(text.version()) {
+                &tab.highlights[..]
+            } else {
+                &[]
+            };
+            (
+                text,
+                Some(tab.id),
+                &mut tab.viewport,
+                spans,
+                &tab.diagnostics[..],
+            )
+        };
+        let font = font(if picker { ".SystemUIFont" } else { code_font() });
+        let selection = document.selection();
+        let caret_line = document.line_at(selection.head);
+        let gutter = if picker {
+            px(12.0)
+        } else {
+            let digits = document.line_count().to_string().len().max(3);
+            px(digits as f32 * font_size * 0.65 + 26.0)
+        };
+        let row_px = f32::from(row_height);
+        let height = f32::from(bounds.size.height);
+        let max_y = (row_px * document.line_count() as f32 - height).max(0.0);
+        if viewport.reveal {
+            let top = caret_line as f32 * row_px;
+            if top < viewport.y {
+                viewport.y = top
+            }
+            if top + row_px > viewport.y + height {
+                viewport.y = top + row_px - height
+            }
+        }
+        viewport.y = viewport.y.clamp(0.0, max_y);
+        let first = (viewport.y / row_px).floor() as usize;
+        let end = ((viewport.y + height) / row_px).ceil() as usize;
+        let mut rows = Vec::new();
+        let marked = document.marked_range();
+        let selected = selection.range();
+        let mut highlight_start = 0;
+        let mut layout = EditorLayout {
+            bounds,
+            text_left: bounds.left() + gutter,
+            x: viewport.x,
+            y: viewport.y,
+            row_height,
+            rows: Vec::new(),
+            version: document.version(),
+            tab_id,
+        };
+        let diagnostics = diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic.range.start.line as usize <= end
+                    && diagnostic.range.end.line as usize >= first
+            })
+            .map(|diagnostic| {
+                let color = if diagnostic.severity == 1 {
+                    theme.error
+                } else {
+                    theme.warning
+                };
+                (encoding.range(document, diagnostic.range), color)
+            })
+            .collect::<Vec<_>>();
+        for line in first..end.min(document.line_count()) {
+            let start = document.line_start(line);
+            let text = document.line(line);
+            let (display, tabs) = expand_tabs(&text);
+            while highlights
+                .get(highlight_start)
+                .is_some_and(|span| span.range.end <= start)
+            {
+                highlight_start += 1;
+            }
+            let runs = text_runs(
+                &display,
+                &tabs,
+                start..start + text.len(),
+                &highlights[highlight_start..],
+                &font,
+                theme,
+            );
+            let shaped =
+                window
+                    .text_system()
+                    .shape_line(display.into(), px(font_size), &runs, None);
+            let number = (!picker).then(|| {
+                let number = (line + 1).to_string();
+                let run = run(
+                    number.len(),
+                    &font,
+                    if line == caret_line {
+                        theme.text
+                    } else {
+                        theme.muted
+                    },
+                );
+                window
+                    .text_system()
+                    .shape_line(number.into(), px(font_size - 1.), &[run], None)
+            });
+            let mut row = Row {
+                line,
+                start,
+                source_len: text.len(),
+                tabs,
+                shaped,
+                number,
+                selection: None,
+                marks: Vec::new(),
+            };
+            let line_end = start + text.len();
+            if selected.start < document.line_start(line + 1)
+                && selected.end > start
+                && !selected.is_empty()
+            {
+                let left = row.x_at(selected.start.max(start));
+                let right = row.x_at(selected.end.min(line_end))
+                    + if selected.end > line_end {
+                        px(font_size * 0.6)
+                    } else {
+                        px(0.0)
+                    };
+                row.selection = Some((left, right));
+            }
+            for (range, color) in diagnostics
+                .iter()
+                .map(|(range, color)| (range, *color))
+                .chain(marked.iter().map(|range| (range, theme.accent)))
+            {
+                if range.start <= line_end && range.end >= start {
+                    let left = row.x_at(range.start.max(start));
+                    let right = row.x_at(range.end.min(line_end));
+                    row.marks.push((left, right, color));
+                }
+            }
+            if viewport.reveal && line == caret_line {
+                let x = f32::from(row.x_at(selection.head));
+                let usable = f32::from(bounds.size.width - gutter).max(20.0) - 12.0;
+                if x < viewport.x {
+                    viewport.x = x.max(0.0)
+                }
+                if x > viewport.x + usable {
+                    viewport.x = (x - usable).max(0.0)
+                }
+                layout.x = viewport.x;
+            }
+            rows.push(row);
+        }
+        viewport.reveal = false;
+        layout.rows = rows;
+        Some((layout, selection.head))
+    }
+}
+
+fn shift_choice(selected: usize, count: usize, direction: isize) -> usize {
+    selected
+        .saturating_add_signed(direction)
+        .min(count.saturating_sub(1))
+}
+
+fn code_font() -> &'static str {
+    if cfg!(windows) {
+        "Consolas"
+    } else {
+        "DejaVu Sans Mono"
+    }
+}
+
+fn expand_tabs(text: &str) -> (String, Vec<(usize, usize)>) {
+    let mut display = String::with_capacity(text.len());
+    let mut tabs = Vec::new();
+    let mut column = 0;
+    for (source, ch) in text.char_indices() {
+        if ch == '\t' {
+            let width = 4 - column % 4;
+            display.extend(std::iter::repeat_n(' ', width));
+            tabs.push((source, width));
+            column += width;
+        } else {
+            display.push(ch);
+            column += 1;
+        }
+    }
+    (display, tabs)
+}
+
+fn display_offset(tabs: &[(usize, usize)], offset: usize) -> usize {
+    offset
+        + tabs
+            .iter()
+            .take_while(|(byte, _)| *byte < offset)
+            .map(|(_, width)| width - 1)
+            .sum::<usize>()
+}
+
+fn run(len: usize, font: &Font, color: Hsla) -> TextRun {
+    TextRun {
+        len,
+        font: font.clone(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }
+}
+
+fn text_runs(
+    display: &str,
+    tabs: &[(usize, usize)],
+    line: Range<usize>,
+    highlights: &[Highlight],
+    font: &Font,
+    theme: Palette,
+) -> Vec<TextRun> {
+    let spans = highlights
+        .iter()
+        .take_while(|span| span.range.start < line.end)
+        .filter(|span| span.range.end > line.start)
+        .collect::<Vec<_>>();
+    if spans.is_empty() {
+        return vec![run(display.len(), font, theme.text)];
+    }
+    let mut points = vec![(0, false, usize::MAX), (display.len(), false, usize::MAX)];
+    for (index, highlight) in spans.iter().enumerate() {
+        let start = display_offset(tabs, highlight.range.start.max(line.start) - line.start);
+        let end = display_offset(tabs, highlight.range.end.min(line.end) - line.start);
+        if start < end {
+            points.push((start, true, index));
+            points.push((end, false, index));
+        }
+    }
+    points.sort_unstable();
+    let mut runs = Vec::new();
+    let mut active = std::collections::BTreeSet::new();
+    let mut prev = 0;
+    for (position, start, span) in points {
+        if position > prev {
+            let color = active
+                .iter()
+                .next_back()
+                .map_or(theme.text, |&index: &usize| theme.syntax(spans[index].kind));
+            runs.push(run(position - prev, font, color));
+            prev = position;
+        }
+        if start {
+            active.insert(span);
+        } else {
+            active.remove(&span);
+        }
+    }
+    runs
+}
+
+fn paint_layout(
+    layout: &EditorLayout,
+    caret: usize,
+    theme: Palette,
+    focused: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    for row in &layout.rows {
+        let origin = layout.origin(row.line);
+        if let Some(number) = &row.number {
+            let at = point(layout.text_left - px(15.) - number.width, origin.y);
+            let _ = number.paint(at, layout.row_height, TextAlign::Left, None, window, cx);
+        }
+    }
+    let left = layout.text_left - px(3.);
+    let clip = Bounds::new(
+        point(left, layout.bounds.top()),
+        size(
+            (layout.bounds.right() - left).max(px(0.0)),
+            layout.bounds.size.height,
+        ),
+    );
+    window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+        for row in &layout.rows {
+            let origin = layout.origin(row.line);
+            let has_caret = row.start <= caret && caret <= row.start + row.source_len;
+            if has_caret && layout.tab_id.is_some() {
+                let bounds = Bounds::new(
+                    point(left, origin.y),
+                    size(clip.size.width, layout.row_height),
+                );
+                window.paint_quad(fill(bounds, theme.current_line));
+            }
+            if let Some((a, b)) = row.selection {
+                let bounds = Bounds::new(
+                    point(origin.x + a.min(b), origin.y),
+                    size((b - a).abs(), layout.row_height),
+                );
+                window.paint_quad(fill(bounds, theme.selection));
+            }
+            let _ = row
+                .shaped
+                .paint(origin, layout.row_height, TextAlign::Left, None, window, cx);
+            for &(a, b, color) in &row.marks {
+                let bounds = Bounds::new(
+                    point(origin.x + a.min(b), origin.y + layout.row_height - px(3.0)),
+                    size((b - a).abs().max(px(3.0)), px(1.5)),
+                );
+                window.paint_quad(fill(bounds, color));
+            }
+            if focused && has_caret {
+                let bounds = Bounds::new(
+                    point(origin.x + row.x_at(caret), origin.y + px(3.0)),
+                    size(px(1.5), layout.row_height - px(6.0)),
+                );
+                window.paint_quad(fill(bounds, theme.accent));
+            }
+        }
+    });
+}
+
+impl EntityInputHandler for ArtStorm {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        actual: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let document = self.input()?;
+        let range = document.byte_range(range);
+        *actual = Some(document.utf16_range(range.clone()));
+        Some(document.slice(range))
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let document = self.input()?;
+        let selection = document.selection();
+        Some(UTF16Selection {
+            range: document.utf16_range(selection.range()),
+            reversed: selection.head < selection.anchor,
+        })
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range: Range<usize>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(document) = self.input_mut() {
+            let range = document.byte_range(range);
+            document.select(Selection {
+                anchor: range.start,
+                head: range.end,
+            });
+            self.selection_changed(cx);
+        }
+    }
+
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        self.input()
+            .map(|document| document.utf16_at(document.len()))
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        let document = self.input()?;
+        document
+            .marked_range()
+            .map(|range| document.utf16_range(range))
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(document) = self.input_mut()
+            && document.marked_range().is_some()
+        {
+            document.commit_composition();
+            self.changed(window, cx);
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.trace_input
+            && self.picker.is_none()
+            && let Some(id) = self.tab().map(|tab| tab.id)
+        {
+            self.edit_started
+                .get_or_insert((id, std::time::Instant::now()));
+        }
+        let text = self.input_text(text);
+        if let Some(document) = self.input_mut() {
+            let range = replacement_range(document, range);
+            document.replace(range, &text);
+            self.changed(window, cx);
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selected: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.input_text(text);
+        if let Some(document) = self.input_mut() {
+            let range = replacement_range(document, range);
+            document.update_composition(range, &text, selected);
+            self.changed(window, cx);
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let document = self.input()?;
+        self.valid_layout()?
+            .bounds_for(document, document.byte_range(range))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        self.valid_layout()?
+            .index_at(point)
+            .map(|byte| self.input().unwrap().utf16_at(byte))
+    }
+}
+
+impl ArtStorm {
+    fn input_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        let text = normalize(text);
+        if self.picker.is_some() && text.contains(['\n', '\t']) {
+            text.replace(['\n', '\t'], " ").into()
+        } else {
+            text
+        }
+    }
+}
+
+fn replacement_range(document: &Document, range: Option<Range<usize>>) -> Range<usize> {
+    range
+        .map(|range| document.byte_range(range))
+        .or_else(|| document.marked_range())
+        .unwrap_or_else(|| document.selection().range())
+}
