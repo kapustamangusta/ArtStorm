@@ -2,6 +2,8 @@
 Name=ArtStorm
 Comment=Native code editor
 Exec=artstorm %f
+Icon=artstorm
+StartupWMClass=artstorm
 Terminal=false
 Type=Application
 Categories=Development;TextEditor;

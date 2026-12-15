@@ -14,11 +14,14 @@ use editor_core::Document;
 use editor_language::{Highlight, RustSyntax, lsp};
 use editor_workspace::{FileIndex, OpenFile};
 use gpui::{
-    App, AppContext, Bounds, Context, FocusHandle, Task, WindowBounds, WindowOptions, px, size,
+    App, AppContext, Bounds, Context, FocusHandle, Image, ImageFormat, Task, WindowBounds,
+    WindowOptions, px, size,
 };
 
 use editor::{EditorLayout, Viewport};
 use project::{Folder, TreeRow};
+
+const APP_ICON: &[u8] = include_bytes!("../../../assets/artstorm-256.png");
 
 struct Tab {
     id: u64,
@@ -47,6 +50,7 @@ struct Suggestions {
 
 struct ArtStorm {
     focus: FocusHandle,
+    icon: Arc<Image>,
     tabs: Vec<Tab>,
     active: Option<usize>,
     next_tab_id: u64,
@@ -80,6 +84,7 @@ impl ArtStorm {
     fn new(cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
+            icon: Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON.to_vec())),
             tabs: Vec::new(),
             active: None,
             next_tab_id: 0,
@@ -172,6 +177,13 @@ fn main() {
         let result = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                app_id: Some("artstorm".to_owned()),
+                #[cfg(target_os = "linux")]
+                icon: Some(Arc::new(
+                    image::load_from_memory_with_format(APP_ICON, image::ImageFormat::Png)
+                        .expect("decode the embedded ArtStorm icon")
+                        .into_rgba8(),
+                )),
                 ..Default::default()
             },
             move |window, cx| {

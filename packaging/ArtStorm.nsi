@@ -4,6 +4,8 @@ Unicode True
 
 Name "ArtStorm ${VERSION}"
 OutFile "${INSTALLER}"
+Icon "${APP_ICON}"
+UninstallIcon "${APP_ICON}"
 InstallDir "$LOCALAPPDATA\Programs\ArtStorm"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
@@ -30,6 +32,7 @@ Section "ArtStorm"
     CreateShortCut "$SMPROGRAMS\ArtStorm.lnk" "$INSTDIR\artstorm.exe"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ArtStorm" "DisplayName" "ArtStorm"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ArtStorm" "DisplayVersion" "${VERSION}"
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ArtStorm" "DisplayIcon" "$INSTDIR\artstorm.exe"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ArtStorm" "InstallLocation" "$INSTDIR"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ArtStorm" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
     WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ArtStorm" "NoModify" 1

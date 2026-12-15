@@ -2,7 +2,7 @@ use std::path::Path;
 
 use editor_language::HighlightKind;
 use gpui::{
-    Context, Div, FontWeight, Hsla, Render, Stateful, Window, div, prelude::*, px, rgb,
+    Context, Div, FontWeight, Hsla, Render, Stateful, Window, div, img, prelude::*, px, rgb,
     uniform_list,
 };
 
@@ -120,13 +120,7 @@ impl ArtStorm {
                     .gap_3()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .text_color(theme.accent)
-                            .text_size(px(17.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("ArtStorm"),
-                    )
+                    .child(img(self.icon.clone()).size(px(32.)).flex_none())
                     .child(div().w(px(1.)).h(px(20.)).bg(theme.border))
                     .child(
                         button("open-folder", "Папка", "Ctrl+Shift+O", theme).on_click(

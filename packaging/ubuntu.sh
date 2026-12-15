@@ -10,6 +10,7 @@ trap 'rm -rf -- "$stage"' EXIT
 
 install -Dm755 "$binary" "$stage/usr/bin/artstorm"
 install -Dm644 packaging/artstorm.desktop "$stage/usr/share/applications/artstorm.desktop"
+install -Dm644 assets/artstorm-256.png "$stage/usr/share/icons/hicolor/256x256/apps/artstorm.png"
 mkdir -p "$stage/DEBIAN" "$stage/debian"
 cat > "$stage/debian/control" <<'EOF'
 Source: artstorm

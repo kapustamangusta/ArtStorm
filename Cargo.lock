@@ -209,8 +209,10 @@ dependencies = [
  "editor-core",
  "editor-language",
  "editor-workspace",
+ "embed-resource",
  "gpui-pre",
  "gpui-pre-platform",
+ "image",
  "unicode-segmentation",
 ]
 
