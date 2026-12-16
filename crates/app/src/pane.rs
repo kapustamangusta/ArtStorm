@@ -1,4 +1,4 @@
-use editor_core::Selection;
+use editor_core::{Selection, SelectionSet};
 use gpui::{Context, Window};
 
 use crate::{
@@ -65,14 +65,14 @@ impl Pane {
 }
 
 impl Buffer {
-    pub fn selection_in(&self, pane: PaneId) -> Selection {
+    pub fn selections_in(&self, pane: PaneId) -> &SelectionSet {
         let document = &self.file.document;
         if self.selection_pane == pane {
-            document.selection()
+            document.selections()
         } else {
             document
-                .secondary_selection()
-                .expect("shared buffer has two selections")
+                .secondary_selections()
+                .expect("shared buffer has two selection sets")
         }
     }
 
@@ -80,7 +80,9 @@ impl Buffer {
         if self.selection_pane == pane {
             self.file.document.select(selection);
         } else {
-            self.file.document.set_secondary_selection(Some(selection));
+            self.file
+                .document
+                .set_secondary_selections(Some(SelectionSet::single(selection)));
         }
     }
 
@@ -93,7 +95,7 @@ impl Buffer {
 
     pub fn keep_selection(&mut self, pane: PaneId) {
         self.activate_in(pane);
-        self.file.document.set_secondary_selection(None);
+        self.file.document.set_secondary_selections(None);
     }
 }
 
@@ -126,13 +128,13 @@ impl ArtStorm {
     pub fn split(&mut self, direction: SplitDirection, window: &Window, cx: &mut Context<Self>) {
         self.split_direction = direction;
         if self.panes.len() == 1 {
+            self.finish_input_composition(window, cx);
             let view = self.active_pane().selected_view().copied();
             self.next_pane_id += 1;
             let mut pane = Pane::new(self.next_pane_id);
             if let Some(view) = view {
                 let document = &mut self.tab_mut().unwrap().file.document;
-                document.commit_composition();
-                document.set_secondary_selection(Some(document.selection()));
+                document.set_secondary_selections(Some(document.selections().clone()));
                 pane.selected = Some(view.buffer);
                 pane.tabs.push(view);
             }
@@ -147,7 +149,7 @@ impl ArtStorm {
         if self.panes.len() < 2 {
             return;
         }
-        self.release_input();
+        self.release_input(window, cx);
         let keep = self.active_pane;
         let removed = self.panes.remove(usize::from(self.panes[0].id == keep));
         for view in removed.tabs {
@@ -174,7 +176,7 @@ impl ArtStorm {
 
     pub fn focus_pane(&mut self, pane: PaneId, window: &Window, cx: &mut Context<Self>) {
         if self.active_pane != pane && self.pane(pane).is_some() {
-            self.release_input();
+            self.release_input(window, cx);
             self.active_pane = pane;
             self.sync_editor_context(window, cx);
         }
@@ -183,7 +185,7 @@ impl ArtStorm {
     pub fn select_tab(&mut self, pane: PaneId, id: u64, window: &Window, cx: &mut Context<Self>) {
         if let Some(editor) = self.pane_mut(pane) {
             editor.open_generation += 1;
-            self.release_input();
+            self.release_input(window, cx);
             self.active_pane = pane;
             self.active_pane_mut().selected = Some(id);
             self.sync_editor_context(window, cx);
@@ -192,7 +194,9 @@ impl ArtStorm {
 
     pub fn show_tab(&mut self, pane: PaneId, id: u64, window: &Window, cx: &mut Context<Self>) {
         if pane == self.active_pane {
-            self.release_input();
+            self.release_input(window, cx);
+        } else if self.active_pane().selected == Some(id) {
+            self.finish_input_composition(window, cx);
         }
         let editor = self.pane_mut(pane).expect("file targets an open pane");
         if !editor.tabs.iter().any(|view| view.buffer == id) {
@@ -203,7 +207,7 @@ impl ArtStorm {
             let buffer = self.buffer_mut(id).unwrap();
             if buffer.selection_pane != pane {
                 let document = &mut buffer.file.document;
-                document.set_secondary_selection(Some(document.selection()));
+                document.set_secondary_selections(Some(document.selections().clone()));
             }
         }
         self.pane_mut(pane).unwrap().selected = Some(id);
@@ -214,10 +218,8 @@ impl ArtStorm {
         }
     }
 
-    pub fn release_input(&mut self) {
-        if let Some(document) = self.input_mut() {
-            document.commit_composition();
-        }
+    pub fn release_input(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.finish_input_composition(window, cx);
         self.picker = None;
         if let Some(find) = &mut self.find {
             find.focused = None;

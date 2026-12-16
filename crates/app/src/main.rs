@@ -3,6 +3,7 @@
 mod editor;
 mod find;
 mod git;
+mod multicursor;
 mod pane;
 mod project;
 mod ui;

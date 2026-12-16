@@ -76,11 +76,7 @@ impl Render for ArtStorm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Palette::new(self.dark);
         let root = div()
-            .key_context(if matches!(self.input_surface(), InputSurface::Find(_)) {
-                "ArtStorm FindInput"
-            } else {
-                "ArtStorm"
-            })
+            .key_context(self.input_surface().key_context())
             .track_focus(&self.focus)
             .relative()
             .flex()
@@ -610,9 +606,10 @@ impl ArtStorm {
                     .flex_none()
                     .when(self.tab().is_some_and(|tab| tab.uri.is_some()), |bar| {
                         bar.child(button("format-rust", "Форматировать", "", theme).on_click(
-                            cx.listener(|view, _, _, cx| {
+                            cx.listener(|view, _, window, cx| {
                                 view.language_request(
                                     editor_language::lsp::Request::Formatting,
+                                    window,
                                     cx,
                                 );
                             }),

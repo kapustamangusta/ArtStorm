@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use editor_core::{Document, Selection, Snapshot};
+use editor_core::{Document, Snapshot};
 use lsp_types::{Position, Range as LspRange, TextEdit};
 use serde_json::{Value, json};
 use url::Url;
@@ -584,50 +584,18 @@ pub fn apply_formatting(
         })
         .collect::<Result<Vec<_>>>()?;
     edits.sort_by_key(|(range, _)| (range.start, range.end));
-    let Some((first, _)) = edits.first() else {
-        return Ok(false);
-    };
-    let start = first.start;
-    let mut end = start;
-    let mut replacement = String::new();
-    let original = document.selection();
-    let mut anchor = None;
-    let mut head = None;
-    for (range, text) in edits {
-        if range.start < end {
-            bail!("Пересекающиеся правки форматирования");
-        }
-        replacement.push_str(&document.slice(end..range.start));
-        let output_start = start + replacement.len();
-        for (byte, mapped) in [(original.anchor, &mut anchor), (original.head, &mut head)] {
-            if mapped.is_none() && byte < range.end {
-                *mapped = Some(if byte < range.start {
-                    output_start - (range.start - byte).min(output_start)
-                } else {
-                    let mut offset = (byte - range.start).min(text.len());
-                    while !text.is_char_boundary(offset) {
-                        offset -= 1;
-                    }
-                    output_start + offset
-                });
-            }
-        }
-        replacement.push_str(&text);
-        end = range.end;
+    if edits.windows(2).any(|pair| pair[0].0.end > pair[1].0.start) {
+        bail!("Пересекающиеся правки форматирования");
     }
-    if document.slice(start..end) == replacement {
-        return Ok(false);
-    }
-    let output_end = start + replacement.len();
-    document.replace_and_select(
-        start..end,
-        &replacement,
-        Selection {
-            anchor: anchor.unwrap_or_else(|| output_end + original.anchor.saturating_sub(end)),
-            head: head.unwrap_or_else(|| output_end + original.head.saturating_sub(end)),
-        },
+    let version = document.version();
+    document.replace_ranges(
+        edits
+            .iter()
+            .map(|(range, text)| (range.clone(), text.as_str()))
+            .collect(),
+        None,
     );
-    Ok(true)
+    Ok(document.version() != version)
 }
 
 fn location(item: &Value) -> Option<Location> {
@@ -718,6 +686,7 @@ fn read_message(input: &mut impl BufRead) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use editor_core::{Cursor, Selection, SelectionSet};
 
     #[test]
     fn positions_round_trip_across_encodings() {
@@ -838,7 +807,9 @@ mod tests {
     #[test]
     fn formatting_applies_unicode_edits_as_one_undo_and_rejects_overlaps() -> Result<()> {
         let mut doc = Document::new("🦀 a  b!");
-        doc.select(Selection::caret(doc.len()));
+        let before = [6, 8, doc.len()].map(Selection::caret).map(Cursor::from);
+        doc.set_selections(before.to_vec(), 2);
+        doc.set_secondary_selections(Some(SelectionSet::single(Selection::caret(8))));
         let edit = |start, end, text: &str| TextEdit {
             range: LspRange::new(Position::new(0, start), Position::new(0, end)),
             new_text: text.to_owned(),
@@ -850,8 +821,17 @@ mod tests {
         )?);
         assert_eq!(doc.snapshot().text(), "🦀 a b?");
         assert_eq!(doc.selection(), Selection::caret(doc.len()));
+        assert_eq!(
+            doc.selections().entries(),
+            [6, 7, doc.len()].map(Selection::caret).map(Cursor::from)
+        );
+        assert_eq!(
+            doc.secondary_selections().unwrap().primary().selection,
+            Selection::caret(7)
+        );
         doc.undo();
         assert_eq!(doc.snapshot().text(), "🦀 a  b!");
+        assert_eq!(doc.selections().entries(), before);
         assert!(
             apply_formatting(
                 &mut doc,

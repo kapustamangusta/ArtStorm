@@ -49,12 +49,22 @@ pub(crate) struct Matches {
     pub current: usize,
 }
 
+pub(crate) fn literal_matches<'a>(
+    text: &'a str,
+    query: &'a str,
+) -> impl Iterator<Item = Range<usize>> + 'a {
+    text.match_indices(query)
+        .map(|(start, matched)| start..start + matched.len())
+}
+
 impl Matches {
     fn new(text: &str, query: &str) -> Self {
         let starts = if query.is_empty() {
             Vec::new()
         } else {
-            text.match_indices(query).map(|(start, _)| start).collect()
+            literal_matches(text, query)
+                .map(|range| range.start)
+                .collect()
         };
         Self {
             starts,
@@ -114,15 +124,16 @@ impl Matches {
             })
     }
 
-    fn replace_all(&self, document: &mut Document, query: &str, replacement: &str) {
-        let (Some(first), Some(last)) = (self.range(0), self.range(self.len().saturating_sub(1)))
-        else {
+    fn replace_all(&self, document: &mut Document, replacement: &str) {
+        let Some(&first) = self.starts.first() else {
             return;
         };
-        let text = document
-            .slice(first.start..last.end)
-            .replace(query, replacement);
-        document.replace_and_select(first.start..last.end, &text, Selection::caret(first.start));
+        let edits = self
+            .starts
+            .iter()
+            .map(|&start| (start..start + self.width, replacement))
+            .collect();
+        document.replace_ranges(edits, Some(Selection::caret(first)));
     }
 }
 
@@ -157,6 +168,7 @@ impl FindBar {
 
 impl ArtStorm {
     pub fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_input_composition(window, cx);
         let Some(tab) = self.tab() else {
             self.report("Откройте файл для поиска", cx);
             return;
@@ -178,9 +190,6 @@ impl ArtStorm {
             String::new()
         };
         self.close_picker(window, cx);
-        if let Some(document) = self.input_mut() {
-            document.commit_composition();
-        }
         let bar = self.find.get_or_insert_with(|| FindBar {
             query: FieldInput::new(&initial_query),
             replacement: FieldInput::new(""),
@@ -206,10 +215,8 @@ impl ArtStorm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.finish_input_composition(window, cx);
         let Some(bar) = &mut self.find else { return };
-        if let Some(previous) = bar.focused {
-            bar.field_mut(previous).document.commit_composition();
-        }
         bar.focused = Some(field);
         let document = &mut bar.field_mut(field).document;
         document.select(Selection {
@@ -312,6 +319,7 @@ impl ArtStorm {
     }
 
     pub fn replace_matches(&mut self, all: bool, window: &Window, cx: &mut Context<Self>) {
+        self.finish_input_composition(window, cx);
         let pane = self.active_pane;
         let Some(id) = self.active_pane().selected else {
             return;
@@ -342,9 +350,8 @@ impl ArtStorm {
             self.report("Текст замены совпадает с запросом", cx);
             return;
         }
-        document.commit_composition();
         if all {
-            matches.replace_all(document, &query, &replacement);
+            matches.replace_all(document, &replacement);
         } else if let Some(range) = matches.range(matches.current) {
             document.replace(range, &replacement);
         }
@@ -357,6 +364,7 @@ impl ArtStorm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use editor_core::SelectionSet;
 
     #[test]
     fn unicode_matches_wrap_and_mark_only_the_visible_part() {
@@ -388,14 +396,23 @@ mod tests {
             head: 5,
         };
         document.select(selection);
-        Matches::new(original, "x").replace_all(&mut document, "x", "$1 🧪");
+        document.set_secondary_selections(Some(SelectionSet::single(Selection::caret(10))));
+        Matches::new(original, "x").replace_all(&mut document, "$1 🧪");
         assert_eq!(document.snapshot().text(), "🦀 $1 🧪\nkeep $1 🧪 end");
+        assert_eq!(
+            document.secondary_selections().unwrap().primary().selection,
+            Selection::caret(16)
+        );
         document.undo();
         assert_eq!(document.snapshot().text(), original);
         assert_eq!(document.selection(), selection);
+        assert_eq!(
+            document.secondary_selections().unwrap().primary().selection,
+            Selection::caret(10)
+        );
         document.redo();
         assert_eq!(document.snapshot().text(), "🦀 $1 🧪\nkeep $1 🧪 end");
-        Matches::new(&document.snapshot().text(), "$1 🧪").replace_all(&mut document, "$1 🧪", "");
+        Matches::new(&document.snapshot().text(), "$1 🧪").replace_all(&mut document, "");
         assert_eq!(document.snapshot().text(), "🦀 \nkeep  end");
     }
 }

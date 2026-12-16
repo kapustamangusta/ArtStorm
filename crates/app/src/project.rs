@@ -454,7 +454,9 @@ impl ArtStorm {
         }
         let active = pane == self.active_pane && editor.selected == Some(id);
         if active {
-            self.release_input();
+            self.release_input(window, cx);
+        } else if self.active_pane().selected == Some(id) {
+            self.finish_input_composition(window, cx);
         }
         let editor = self.pane_mut(pane).unwrap();
         editor.remove(id);
@@ -473,9 +475,7 @@ impl ArtStorm {
     }
 
     pub fn can_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if let Some(tab) = self.tab_mut() {
-            tab.file.document.commit_composition();
-        }
+        self.finish_input_composition(window, cx);
         if self.buffers.iter().any(|tab| tab.saving) {
             self.report("Дождитесь сохранения файлов", cx);
             return false;
@@ -507,8 +507,8 @@ impl ArtStorm {
     }
 
     pub fn save_active(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.finish_input_composition(window, cx);
         let Some(tab) = self.tab_mut() else { return };
-        tab.file.document.commit_composition();
         if tab.saving || !tab.file.dirty() {
             return;
         }
@@ -622,11 +622,9 @@ impl ArtStorm {
             self.report("Откройте файл Rust для перехода к символу", cx);
             return;
         }
+        self.finish_input_composition(window, cx);
         if mode != PickerMode::Commands {
             self.close_find(window, cx);
-        }
-        if let Some(document) = self.input_mut() {
-            document.commit_composition();
         }
         self.dragging = false;
         self.picker_layout = None;
@@ -894,16 +892,23 @@ impl ArtStorm {
         }));
     }
 
-    pub fn language_request(&mut self, kind: lsp::Request, cx: &mut Context<Self>) {
+    pub fn language_request(
+        &mut self,
+        kind: lsp::Request,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if kind == lsp::Request::Formatting {
             if self.picker.is_some() {
                 return;
             }
-            if let Some(tab) = self.tab_mut() {
-                tab.file.document.commit_composition();
-            }
+            self.finish_input_composition(window, cx);
         }
         let Some(tab) = self.tab() else { return };
+        if kind == lsp::Request::Completion && tab.file.document.selections().entries().len() > 1 {
+            self.report("Автодополнение доступно с одним курсором", cx);
+            return;
+        }
         let Some(uri) = &tab.uri else {
             if kind == lsp::Request::Formatting {
                 self.report("Форматирование доступно для файлов Rust", cx);
@@ -980,7 +985,11 @@ impl ArtStorm {
                 caret,
                 context,
                 items,
-            } if self.query_is_current(&uri, version, caret, context) => {
+            } if self.query_is_current(&uri, version, caret, context)
+                && self
+                    .tab()
+                    .is_some_and(|tab| tab.file.document.selections().entries().len() == 1) =>
+            {
                 self.message = if items.is_empty() {
                     "Нет вариантов".to_owned()
                 } else {
@@ -1043,6 +1052,9 @@ impl ArtStorm {
         };
         let Some(tab) = self.tab_mut() else { return };
         let document = &mut tab.file.document;
+        if document.selections().entries().len() != 1 {
+            return;
+        }
         let selection = document.selection();
         let primary = completion.range.map_or_else(
             || {
