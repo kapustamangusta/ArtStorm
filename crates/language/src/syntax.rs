@@ -23,6 +23,14 @@ pub struct Highlight {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RustBlock {
+    pub open: usize,
+    pub close: usize,
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RustSymbolKind {
     Function,
     Method,
@@ -144,10 +152,8 @@ impl RustSyntax {
         let Some(tree) = &self.tree else {
             return Vec::new();
         };
-        let mut cursor = tree.walk();
         let mut symbols = Vec::new();
-        loop {
-            let node = cursor.node();
+        visit_nodes(tree, |node| {
             if let Some(kind) = RustSymbolKind::for_node(node)
                 && let Some(name) = node
                     .child_by_field_name("name")
@@ -160,14 +166,37 @@ impl RustSyntax {
                     byte: name.start_byte(),
                 });
             }
-            if !cursor.goto_first_child() {
-                while !cursor.goto_next_sibling() {
-                    if !cursor.goto_parent() {
-                        return symbols;
-                    }
-                }
+        });
+        symbols
+    }
+
+    pub fn blocks(&self) -> Vec<RustBlock> {
+        let Some(tree) = &self.tree else {
+            return Vec::new();
+        };
+        let mut blocks = Vec::new();
+        visit_nodes(tree, |node| {
+            if node.is_named()
+                && !node.is_error()
+                && node.child_count() >= 2
+                && node.end_position().row > node.start_position().row + 1
+                && let (Some(open), Some(close)) =
+                    (node.child(0), node.child((node.child_count() - 1) as u32))
+                && open.kind() == "{"
+                && close.kind() == "}"
+                && !open.is_missing()
+                && !close.is_missing()
+                && close.start_position().row > open.start_position().row + 1
+            {
+                blocks.push(RustBlock {
+                    open: open.start_byte(),
+                    close: close.start_byte(),
+                    start_line: open.start_position().row,
+                    end_line: close.start_position().row,
+                });
             }
-        }
+        });
+        blocks
     }
 
     fn parse(&mut self, text: String) {
@@ -179,6 +208,20 @@ impl RustSyntax {
         }
         self.tree = self.parser.parse(&text, self.tree.as_ref());
         self.text = text;
+    }
+}
+
+fn visit_nodes(tree: &Tree, mut visit: impl FnMut(Node<'_>)) {
+    let mut cursor = tree.walk();
+    loop {
+        visit(cursor.node());
+        if !cursor.goto_first_child() {
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -223,6 +266,41 @@ fn point_at(text: &str, byte: usize) -> Point {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folds_use_paired_rust_braces_and_ignore_literals_and_comments() -> Result<()> {
+        let text = concat!(
+            "mod outer {\n",
+            "    fn inner() {\n",
+            "        let _ = r\"{\n",
+            "            🦀\n",
+            "        }\";\n",
+            "        /* {\n",
+            "        ignored\n",
+            "        } */\n",
+            "    }\n",
+            "}\n",
+            "fn short() {\n",
+            "}\n",
+            "fn incomplete() {\n",
+            "    let x = 0;\n",
+        );
+        let mut syntax = RustSyntax::new()?;
+        syntax.update(text.to_owned());
+        let blocks = syntax.blocks();
+        assert_eq!(
+            blocks
+                .iter()
+                .map(|block| (block.start_line, block.end_line))
+                .collect::<Vec<_>>(),
+            [(0, 9), (1, 8)]
+        );
+        for block in blocks {
+            assert_eq!(text.as_bytes()[block.open], b'{');
+            assert_eq!(text.as_bytes()[block.close], b'}');
+        }
+        Ok(())
+    }
 
     #[test]
     fn incremental_edit_matches_fresh_parse() -> Result<()> {

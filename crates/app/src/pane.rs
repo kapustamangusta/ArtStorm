@@ -4,6 +4,7 @@ use gpui::{Context, Window};
 use crate::{
     ArtStorm, Buffer,
     editor::{EditorLayout, Viewport},
+    fold::Folds,
 };
 
 pub(crate) type PaneId = u64;
@@ -14,10 +15,11 @@ pub(crate) enum SplitDirection {
     Down,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct TabView {
     pub buffer: u64,
     pub viewport: Viewport,
+    pub folds: Folds,
 }
 
 pub(crate) struct Pane {
@@ -129,7 +131,7 @@ impl ArtStorm {
         self.split_direction = direction;
         if self.panes.len() == 1 {
             self.finish_input_composition(window, cx);
-            let view = self.active_pane().selected_view().copied();
+            let view = self.active_pane().selected_view().cloned();
             self.next_pane_id += 1;
             let mut pane = Pane::new(self.next_pane_id);
             if let Some(view) = view {
@@ -153,12 +155,13 @@ impl ArtStorm {
         let keep = self.active_pane;
         let removed = self.panes.remove(usize::from(self.panes[0].id == keep));
         for view in removed.tabs {
+            let id = view.buffer;
             let pane = self.active_pane_mut();
-            if pane.tabs.iter().any(|tab| tab.buffer == view.buffer) {
-                self.buffer_mut(view.buffer).unwrap().keep_selection(keep);
+            if pane.tabs.iter().any(|tab| tab.buffer == id) {
+                self.buffer_mut(id).unwrap().keep_selection(keep);
             } else {
                 pane.tabs.push(view);
-                self.buffer_mut(view.buffer).unwrap().selection_pane = keep;
+                self.buffer_mut(id).unwrap().selection_pane = keep;
             }
         }
         let pane = self.active_pane_mut();
@@ -203,6 +206,7 @@ impl ArtStorm {
             editor.tabs.push(TabView {
                 buffer: id,
                 viewport: Viewport::revealing(),
+                folds: Folds::default(),
             });
             let buffer = self.buffer_mut(id).unwrap();
             if buffer.selection_pane != pane {

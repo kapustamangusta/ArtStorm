@@ -1,4 +1,4 @@
 pub mod lsp;
 mod syntax;
 
-pub use syntax::{Highlight, HighlightKind, RustSymbol, RustSymbolKind, RustSyntax};
+pub use syntax::{Highlight, HighlightKind, RustBlock, RustSymbol, RustSymbolKind, RustSyntax};

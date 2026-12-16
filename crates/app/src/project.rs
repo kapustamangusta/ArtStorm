@@ -390,6 +390,7 @@ impl ArtStorm {
             syntax: Arc::new(Mutex::new(None)),
             analysis: None,
             highlights: Vec::new(),
+            blocks: Vec::new(),
             highlight_version: None,
             diagnostics: Vec::new(),
         });
@@ -868,13 +869,15 @@ impl ArtStorm {
             if send.is_err() {
                 return;
             }
-            let highlights = executor
+            let analysis = executor
                 .spawn(async move {
                     let mut syntax = syntax.lock().ok()?;
                     if syntax.is_none() {
                         *syntax = RustSyntax::new().ok();
                     }
-                    Some(syntax.as_mut()?.update(snapshot.text()))
+                    let syntax = syntax.as_mut()?;
+                    let highlights = syntax.update(snapshot.text());
+                    Some((highlights, syntax.blocks()))
                 })
                 .await;
             let _ = view.update_in(cx, |view, _, cx| {
@@ -882,10 +885,18 @@ impl ArtStorm {
                     .buffers
                     .iter_mut()
                     .find(|tab| tab.id == id && tab.file.document.version() == version)
-                    && let Some(highlights) = highlights
+                    && let Some((highlights, blocks)) = analysis
                 {
                     tab.highlights = highlights;
+                    tab.blocks = blocks;
                     tab.highlight_version = Some(version);
+                    for pane in &mut view.panes {
+                        if let Some(editor) =
+                            pane.tabs.iter_mut().find(|editor| editor.buffer == id)
+                        {
+                            editor.folds.reconcile(&tab.file.document, &tab.blocks);
+                        }
+                    }
                     cx.notify();
                 }
             });

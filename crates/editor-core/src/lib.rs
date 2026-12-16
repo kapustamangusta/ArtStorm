@@ -1,4 +1,10 @@
-use std::ops::Range;
+use std::{
+    ops::Range,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use ropey::Rope;
 use unicode_segmentation::UnicodeSegmentation;
@@ -113,6 +119,10 @@ pub struct Snapshot {
     pub revision: u64,
 }
 
+/// A byte that follows committed edits and becomes invalid if its text is replaced.
+#[derive(Clone)]
+pub struct ByteAnchor(Arc<AtomicUsize>);
+
 impl Snapshot {
     pub fn text(&self) -> String {
         self.text.to_string()
@@ -165,6 +175,7 @@ struct Composition {
 
 pub struct Document {
     text: Rope,
+    anchors: Vec<Weak<AtomicUsize>>,
     selections: SelectionSet,
     secondary_selections: Option<SelectionSet>,
     version: u64,
@@ -178,6 +189,7 @@ impl Document {
     pub fn new(text: &str) -> Self {
         Self {
             text: Rope::from_str(text),
+            anchors: Vec::new(),
             selections: SelectionSet::single(Selection::default()),
             secondary_selections: None,
             version: 0,
@@ -278,6 +290,29 @@ impl Document {
         self.text.byte_slice(range).to_string()
     }
 
+    /// Track a byte in the committed document.
+    pub fn track_byte(&mut self, byte: usize) -> ByteAnchor {
+        assert!(self.composition.is_none() && byte < self.len());
+        let anchor = Arc::new(AtomicUsize::new(byte));
+        self.anchors.retain(|anchor| anchor.strong_count() > 0);
+        self.anchors.push(Arc::downgrade(&anchor));
+        ByteAnchor(anchor)
+    }
+
+    pub fn resolve_byte(&self, anchor: &ByteAnchor) -> Option<usize> {
+        let byte = anchor.0.load(Ordering::Relaxed);
+        if byte == usize::MAX {
+            return None;
+        }
+        if let Some(composition) = &self.composition
+            && byte >= composition.target.start
+        {
+            return (byte >= composition.target.end)
+                .then(|| composition.range.end + (byte - composition.target.end));
+        }
+        Some(byte)
+    }
+
     pub fn utf16_at(&self, byte: usize) -> usize {
         self.text
             .char_to_utf16_cu(self.text.byte_to_char(byte.min(self.len())))
@@ -366,6 +401,29 @@ impl Document {
             })
             .collect();
         self.replace_targets(ranges);
+    }
+
+    pub fn insert_newline_with_indent(&mut self) {
+        self.commit_composition();
+        let replacements: Vec<_> = self
+            .selections
+            .entries()
+            .iter()
+            .map(|cursor| {
+                let start = cursor.selection.range().start;
+                let line_start = self.line_start(self.line_at(start));
+                let prefix = self.text.byte_slice(line_start..start);
+                let mut replacement = String::from("\n");
+                replacement.extend(
+                    prefix
+                        .bytes()
+                        .take_while(|byte| matches!(byte, b' ' | b'\t'))
+                        .map(char::from),
+                );
+                replacement
+            })
+            .collect();
+        self.replace_selections(|index| &replacements[index]);
     }
 
     pub fn replace_at_primary(&mut self, range: Range<usize>, text: &str) {
@@ -662,6 +720,40 @@ impl Document {
             self.secondary_selections =
                 Some(self.remap_set(secondary, changes, backwards, preserve_offset));
         }
+        self.anchors.retain(|anchor| {
+            let Some(anchor) = anchor.upgrade() else {
+                return false;
+            };
+            let byte = anchor.load(Ordering::Relaxed);
+            let index = changes.partition_point(|change| {
+                let start = if backwards {
+                    change.after_start
+                } else {
+                    change.before_start
+                };
+                start <= byte
+            });
+            if byte != usize::MAX
+                && let Some(change) = index.checked_sub(1).map(|i| &changes[i])
+            {
+                let (range, end) = if backwards {
+                    (
+                        change.backward().0,
+                        change.before_start + change.removed.len(),
+                    )
+                } else {
+                    (
+                        change.forward().0,
+                        change.after_start + change.inserted.len(),
+                    )
+                };
+                let mapped = byte
+                    .checked_sub(range.end)
+                    .map_or(usize::MAX, |offset| end + offset);
+                anchor.store(mapped, Ordering::Relaxed);
+            }
+            true
+        });
         self.version += 1;
     }
 
@@ -795,6 +887,61 @@ mod tests {
             .iter()
             .map(|&byte| Selection::caret(byte).into())
             .collect()
+    }
+
+    #[test]
+    fn newline_inherits_each_selection_start_indent_in_one_edit() {
+        let original = "  ёжх\n\t \tмир\n    конец";
+        let mut doc = Document::new(original);
+        let start = "  ёж".len();
+        let second = "  ёжх\n\t \tмир".len();
+        doc.set_selections(
+            vec![
+                Selection {
+                    anchor: "  ёжх\n\t ".len(),
+                    head: start,
+                }
+                .into(),
+                Selection::caret(second).into(),
+                Selection::caret(second + "\n  ".len()).into(),
+            ],
+            1,
+        );
+        let before = doc.selections().clone();
+
+        doc.insert_newline_with_indent();
+
+        assert_eq!(doc.snapshot().text(), "  ёж\n  \tмир\n\t \t\n  \n    конец");
+        assert_eq!(
+            doc.selections().entries(),
+            carets(&[
+                "  ёж\n  ".len(),
+                "  ёж\n  \tмир\n\t \t".len(),
+                "  ёж\n  \tмир\n\t \t\n  \n  ".len(),
+            ])
+        );
+        assert_eq!(doc.selections().primary_index(), 1);
+        let after = doc.selections().clone();
+        doc.undo();
+        assert_eq!(doc.snapshot().text(), original);
+        assert_eq!(doc.selections(), &before);
+        doc.redo();
+        assert_eq!(doc.selections(), &after);
+    }
+
+    #[test]
+    fn byte_anchors_follow_ime_previews_and_only_commit_once() {
+        let mut document = Document::new("{}");
+        let after = document.track_byte(1);
+        document.update_composition(0..0, "🦀", None);
+        assert_eq!(document.resolve_byte(&after), Some(5));
+        document.cancel_composition();
+        assert_eq!(document.resolve_byte(&after), Some(1));
+        document.update_composition(0..0, "🦀", None);
+        document.confirm_composition("ёж");
+        assert_eq!(document.resolve_byte(&after), Some(5));
+        document.undo();
+        assert_eq!(document.resolve_byte(&after), Some(1));
     }
 
     #[test]

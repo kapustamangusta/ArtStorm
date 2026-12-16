@@ -3,7 +3,7 @@ use std::ops::Range;
 use editor_core::{Cursor, Document, Selection};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::find::literal_matches;
+use crate::{find::literal_matches, fold::VisibleRows};
 
 pub(crate) fn column_at(document: &Document, byte: usize) -> usize {
     let start = document.line_start(document.line_at(byte));
@@ -19,7 +19,7 @@ pub(crate) fn byte_at_column(document: &Document, line: usize, column: usize) ->
     document.line_start(line) + offset
 }
 
-pub(crate) fn add_vertical(document: &mut Document, direction: isize) -> bool {
+pub(crate) fn add_vertical(document: &mut Document, direction: isize, rows: &VisibleRows) -> bool {
     let set = document.selections();
     let source = if direction < 0 {
         set.entries().first()
@@ -28,16 +28,17 @@ pub(crate) fn add_vertical(document: &mut Document, direction: isize) -> bool {
     }
     .unwrap();
     let line = document.line_at(source.selection.head);
-    let Some(target) = line
+    let Some(target) = rows
+        .row(line)
         .checked_add_signed(direction)
-        .filter(|line| *line < document.line_count())
+        .filter(|row| *row < rows.count(document.line_count()))
     else {
         return false;
     };
     let column = source
         .goal_column
         .unwrap_or_else(|| column_at(document, source.selection.head));
-    let byte = byte_at_column(document, target, column);
+    let byte = byte_at_column(document, rows.line(target), column);
     add_cursor(document, byte, Some(column))
 }
 
@@ -222,13 +223,14 @@ mod tests {
         let mut doc = Document::new("я👩‍💻x\nq\nабя\n");
         let first = "я👩‍💻".len();
         doc.select(Selection::caret(first));
-        assert!(add_vertical(&mut doc, 1));
+        let rows = VisibleRows::default();
+        assert!(add_vertical(&mut doc, 1, &rows));
         assert_eq!(doc.selection().head, doc.line_start(1) + 1);
-        assert!(add_vertical(&mut doc, 1));
+        assert!(add_vertical(&mut doc, 1, &rows));
         assert_eq!(doc.selection().head, doc.line_start(2) + "аб".len());
-        assert!(add_vertical(&mut doc, 1));
+        assert!(add_vertical(&mut doc, 1, &rows));
         assert_eq!(doc.selection().head, doc.len());
-        assert!(!add_vertical(&mut doc, 1));
+        assert!(!add_vertical(&mut doc, 1, &rows));
         assert!(!add_cursor(&mut doc, first, None));
         assert_eq!(doc.selections().entries().len(), 4);
     }

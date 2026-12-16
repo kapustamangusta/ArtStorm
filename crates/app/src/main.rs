@@ -2,6 +2,7 @@
 
 mod editor;
 mod find;
+mod fold;
 mod git;
 mod multicursor;
 mod pane;
@@ -15,7 +16,7 @@ use std::{
 };
 
 use editor_core::Document;
-use editor_language::{Highlight, RustSymbol, RustSyntax, lsp};
+use editor_language::{Highlight, RustBlock, RustSymbol, RustSyntax, lsp};
 use editor_workspace::{FileIndex, OpenFile, search::TextMatch};
 use gpui::{
     App, AppContext, Bounds, Context, FocusHandle, Image, ImageFormat, Task, WindowBounds,
@@ -38,6 +39,7 @@ struct Buffer {
     syntax: Arc<Mutex<Option<RustSyntax>>>,
     analysis: Option<Task<()>>,
     highlights: Vec<Highlight>,
+    blocks: Vec<RustBlock>,
     highlight_version: Option<u64>,
     diagnostics: Vec<lsp::Diagnostic>,
 }

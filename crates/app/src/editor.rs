@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use editor_core::{Cursor, Document, Selection};
-use editor_language::{Highlight, lsp};
+use editor_language::{Highlight, RustBlock, lsp};
 use editor_workspace::normalize;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Div, ElementInputHandler,
@@ -14,6 +14,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::{
     ArtStorm, PickerMode, PickerResult,
     find::FindField,
+    fold::VisibleRows,
     multicursor,
     pane::{PaneId, SplitDirection},
     ui::Palette,
@@ -63,6 +64,7 @@ impl Viewport {
 pub(crate) struct EditorLayout {
     bounds: Bounds<Pixels>,
     text_left: Pixels,
+    fold_left: Pixels,
     x: f32,
     y: f32,
     row_height: Pixels,
@@ -74,15 +76,23 @@ pub(crate) struct EditorLayout {
 
 struct Row {
     line: usize,
+    display_row: usize,
     start: usize,
     source_len: usize,
     tabs: Vec<(usize, usize)>,
     shaped: ShapedLine,
     number: Option<ShapedLine>,
+    fold: Option<FoldControl>,
     selections: Vec<(Pixels, Pixels)>,
     carets: Vec<Pixels>,
     matches: Vec<(Pixels, Pixels, bool)>,
     marks: Vec<(Pixels, Pixels, Hsla)>,
+}
+
+struct FoldControl {
+    block: RustBlock,
+    arrow: ShapedLine,
+    ellipsis: Option<ShapedLine>,
 }
 
 impl Row {
@@ -109,10 +119,10 @@ impl Row {
 }
 
 impl EditorLayout {
-    fn origin(&self, line: usize) -> Point<Pixels> {
+    fn origin(&self, row: &Row) -> Point<Pixels> {
         point(
             self.text_left - px(self.x),
-            self.bounds.top() + self.row_height * line as f32 - px(self.y),
+            self.bounds.top() + self.row_height * row.display_row as f32 - px(self.y),
         )
     }
 
@@ -121,7 +131,7 @@ impl EditorLayout {
             .rows
             .iter()
             .find(|row| row.line == document.line_at(range.start))?;
-        let origin = self.origin(row.line);
+        let origin = self.origin(row);
         let first = row.x_at(range.start);
         let last = row.x_at(range.end);
         Some(Bounds::new(
@@ -130,12 +140,31 @@ impl EditorLayout {
         ))
     }
 
-    fn index_at(&self, point: Point<Pixels>) -> Option<usize> {
+    fn row_at(&self, point: Point<Pixels>) -> Option<&Row> {
         let local = f32::from(point.y - self.bounds.top()) + self.y;
-        let line = ((local / f32::from(self.row_height)).floor().max(0.0) as usize)
-            .clamp(self.rows.first()?.line, self.rows.last()?.line);
-        let row = self.rows.iter().find(|row| row.line == line)?;
-        Some(row.byte_at(point.x - self.origin(line).x))
+        let first = self.rows.first()?.display_row;
+        let index = (local / f32::from(self.row_height)).floor().max(0.0) as usize;
+        self.rows
+            .get(index.saturating_sub(first).min(self.rows.len() - 1))
+    }
+
+    fn index_at(&self, point: Point<Pixels>) -> Option<usize> {
+        let row = self.row_at(point)?;
+        Some(row.byte_at(point.x - self.origin(row).x))
+    }
+
+    fn fold_at(&self, point: Point<Pixels>) -> Option<RustBlock> {
+        let row = self.row_at(point)?;
+        let fold = row.fold.as_ref()?;
+        let origin = self.origin(row);
+        let end = origin.x + row.shaped.width;
+        let over_gutter = (self.fold_left..self.text_left - px(3.)).contains(&point.x);
+        let over_ellipsis = fold.ellipsis.as_ref().is_some_and(|ellipsis| {
+            point.x >= self.text_left && (end..end + ellipsis.width).contains(&point.x)
+        });
+        ((over_gutter || over_ellipsis)
+            && (origin.y..origin.y + self.row_height).contains(&point.y))
+        .then_some(fold.block)
     }
 }
 
@@ -176,6 +205,7 @@ enum Command {
     Split(SplitDirection),
     NextPane,
     MergePanes,
+    ToggleFold,
     CommandPalette,
     Picker,
     FindSymbol,
@@ -315,6 +345,7 @@ commands! {
     SplitDown => ["ctrl-shift-f2"] => Command::Split(SplitDirection::Down); "Разделить редактор вниз", Global,
     NextPane => ["ctrl-f3"] => Command::NextPane; "Переключить область редактора", Split,
     MergePanes => ["ctrl-shift-f3"] => Command::MergePanes; "Объединить области редактора", Split,
+    ToggleFold => ["ctrl-f4"] in "ArtStorm && EditorInput" => Command::ToggleFold; "Свернуть или развернуть блок Rust", Rust,
     Diagnostics => ["ctrl-shift-m"] => Command::Diagnostics; "Диагностика текущего файла", File,
     Definition => ["f12"] => Command::Definition; "Перейти к определению в Rust", Rust,
     Completion => ["ctrl-space"] => Command::Complete; "Показать дополнения кода Rust", Rust,
@@ -422,10 +453,11 @@ impl ArtStorm {
             Command::AddCursor(_) | Command::SelectOccurrences(_) => {
                 if matches!(surface, InputSurface::Editor(_)) {
                     self.finish_input_composition(window, cx);
+                    let rows = self.input_rows();
                     if let Some(document) = self.input_mut()
                         && match command {
                             Command::AddCursor(direction) => {
-                                multicursor::add_vertical(document, direction)
+                                multicursor::add_vertical(document, direction, &rows)
                             }
                             Command::SelectOccurrences(all) => {
                                 multicursor::select_occurrences(document, all)
@@ -514,13 +546,16 @@ impl ArtStorm {
                 } else if let Some(suggestions) = &self.suggestions {
                     self.accept_completion(suggestions.selected, window, cx);
                 } else {
-                    let text = if matches!(command, Command::Enter) {
-                        "\n"
-                    } else {
-                        "\t"
-                    };
                     self.finish_input_composition(window, cx);
-                    self.replace_text_in_range(None, text, window, cx);
+                    if matches!(command, Command::Enter) {
+                        self.start_input_trace();
+                        if let Some(document) = self.input_mut() {
+                            document.insert_newline_with_indent();
+                            self.input_changed(window, cx);
+                        }
+                    } else {
+                        self.replace_text_in_range(None, "\t", window, cx);
+                    }
                 }
             }
             Command::Escape => {
@@ -578,6 +613,12 @@ impl ArtStorm {
             Command::Split(direction) => self.split(direction, window, cx),
             Command::NextPane => self.next_pane(window, cx),
             Command::MergePanes => self.merge_panes(window, cx),
+            Command::ToggleFold => {
+                self.finish_input_composition(window, cx);
+                if let Some(block) = self.block_at_caret() {
+                    self.toggle_fold(block, true, cx);
+                }
+            }
             Command::CommandPalette => self.open_picker(PickerMode::Commands, window, cx),
             Command::Picker => self.open_picker(PickerMode::Files, window, cx),
             Command::FindSymbol => self.open_picker(PickerMode::Symbols, window, cx),
@@ -633,6 +674,99 @@ impl ArtStorm {
         cx.notify();
     }
 
+    fn block_at_caret(&self) -> Option<RustBlock> {
+        let tab = self.tab()?;
+        let document = &tab.file.document;
+        let line = document.line_at(document.selection().head);
+        let collapsed = self
+            .active_pane()
+            .selected_view()?
+            .folds
+            .collapsed(document);
+        let blocks = if tab.highlight_version == Some(document.version()) {
+            &tab.blocks
+        } else {
+            &collapsed
+        };
+        collapsed
+            .iter()
+            .find(|block| block.start_line == line)
+            .or_else(|| blocks.iter().find(|block| block.start_line == line))
+            .or_else(|| collapsed.iter().find(|block| block.end_line == line))
+            .or_else(|| {
+                blocks
+                    .iter()
+                    .rev()
+                    .find(|block| block.start_line < line && line <= block.end_line)
+            })
+            .copied()
+    }
+
+    fn toggle_fold(&mut self, block: RustBlock, reveal_caret: bool, cx: &mut Context<Self>) {
+        let pane = self
+            .panes
+            .iter_mut()
+            .find(|pane| pane.id == self.active_pane)
+            .unwrap();
+        let Some(view) = pane.selected_view_mut() else {
+            return;
+        };
+        let tab = self
+            .buffers
+            .iter_mut()
+            .find(|tab| tab.id == view.buffer)
+            .unwrap();
+        let document = &mut tab.file.document;
+        let valid = tab.highlight_version == Some(document.version())
+            && tab
+                .blocks
+                .binary_search_by_key(&block.open, |block| block.open)
+                .is_ok_and(|index| tab.blocks[index] == block);
+        if !valid && !view.folds.collapsed(document).contains(&block) {
+            return;
+        }
+        if view.folds.toggle(document, block) {
+            let selections = document.selections();
+            let header_end =
+                document.line_start(block.start_line) + document.line(block.start_line).len();
+            let hidden =
+                document.line_start(block.start_line + 1)..document.line_start(block.end_line);
+            let move_to_header = |byte| {
+                if hidden.contains(&byte) {
+                    header_end
+                } else {
+                    byte
+                }
+            };
+            let mut entries = selections.entries().to_vec();
+            for cursor in &mut entries {
+                let selection = Selection {
+                    anchor: move_to_header(cursor.selection.anchor),
+                    head: move_to_header(cursor.selection.head),
+                };
+                if selection != cursor.selection {
+                    *cursor = selection.into();
+                }
+            }
+            document.set_selections(entries, selections.primary_index());
+        }
+        if reveal_caret {
+            view.viewport.reveal_caret();
+        }
+        pane.layout = None;
+        self.suggestions = None;
+        cx.notify();
+    }
+
+    fn input_rows(&self) -> VisibleRows {
+        if let InputSurface::Editor(_) = self.input_surface()
+            && let (Some(view), Some(tab)) = (self.active_pane().selected_view(), self.tab())
+        {
+            return VisibleRows::new(&view.folds.collapsed(&tab.file.document));
+        }
+        VisibleRows::default()
+    }
+
     fn move_carets(
         &mut self,
         motion: Motion,
@@ -646,6 +780,7 @@ impl ArtStorm {
                 .max(1.0) as isize
         });
         self.finish_input_composition(window, cx);
+        let rows = self.input_rows();
         let Some(document) = self.input_mut() else {
             return;
         };
@@ -653,7 +788,7 @@ impl ArtStorm {
         let entries = selections
             .entries()
             .iter()
-            .map(|&cursor| move_cursor(document, cursor, motion, extend, page))
+            .map(|&cursor| move_cursor(document, cursor, motion, extend, page, &rows))
             .collect();
         document.set_selections(entries, selections.primary_index());
         self.input_selection_changed(cx);
@@ -669,8 +804,22 @@ impl ArtStorm {
 
     pub(crate) fn selection_changed(&mut self, cx: &mut Context<Self>) {
         self.suggestions = None;
-        if let Some(tab) = self.active_pane_mut().selected_view_mut() {
-            tab.viewport.reveal_caret();
+        let pane = self
+            .panes
+            .iter_mut()
+            .find(|pane| pane.id == self.active_pane)
+            .unwrap();
+        if let Some(view) = pane.selected_view_mut() {
+            let tab = self
+                .buffers
+                .iter()
+                .find(|tab| tab.id == view.buffer)
+                .unwrap();
+            let document = &tab.file.document;
+            view.viewport.reveal_caret();
+            if view.folds.reveal(document, document.selections()) {
+                pane.layout = None;
+            }
         }
         cx.notify();
     }
@@ -757,6 +906,9 @@ impl ArtStorm {
         let mut byte = self
             .layout_for(surface)
             .and_then(|layout| layout.index_at(event.position));
+        let fold = self
+            .layout_for(surface)
+            .and_then(|layout| layout.fold_at(event.position));
         if shares_input
             && let Some(byte) = &mut byte
             && let Some(document) = self.input_mut()
@@ -786,6 +938,11 @@ impl ArtStorm {
         }
         self.focus.focus(window, cx);
         self.finish_input_composition(window, cx);
+        if let Some(block) = fold {
+            self.dragging = false;
+            self.toggle_fold(block, false, cx);
+            return;
+        }
         if surface.adds_cursor(event) {
             self.dragging = false;
             if let Some(byte) = byte
@@ -862,9 +1019,12 @@ impl ArtStorm {
             return;
         };
         let line_count = editor
-            .selected
-            .and_then(|id| self.buffer(id))
-            .map_or(0, |tab| tab.file.document.line_count());
+            .selected_view()
+            .and_then(|view| {
+                let document = &self.buffer(view.buffer)?.file.document;
+                Some(VisibleRows::new(&view.folds.collapsed(document)).count(document.line_count()))
+            })
+            .unwrap_or(0);
         let visible_height = editor
             .layout
             .as_ref()
@@ -989,43 +1149,54 @@ impl ArtStorm {
         let find_matches = (surface == InputSurface::Editor(self.active_pane))
             .then(|| self.find.as_ref()?.matches.as_ref())
             .flatten();
-        let (document, selections, tab_id, viewport, highlights, diagnostics) = match surface {
-            InputSurface::Picker => (
-                &self.picker.as_ref()?.query,
-                self.picker.as_ref()?.query.selections(),
-                None,
-                &mut field_viewport,
-                &[][..],
-                &[][..],
-            ),
-            InputSurface::Find(field) => (
-                &self.find.as_ref()?.field(field).document,
-                self.find.as_ref()?.field(field).document.selections(),
-                None,
-                &mut field_viewport,
-                &[][..],
-                &[][..],
-            ),
-            InputSurface::Editor(pane) => {
-                let editor = self.panes.iter_mut().find(|editor| editor.id == pane)?;
-                let view = editor.selected_view_mut()?;
-                let tab = self.buffers.iter().find(|tab| tab.id == view.buffer)?;
-                let text = &tab.file.document;
-                let spans = if tab.highlight_version == Some(text.version()) {
-                    &tab.highlights[..]
-                } else {
-                    &[][..]
-                };
-                (
-                    text,
-                    tab.selections_in(pane),
-                    Some(tab.id),
-                    &mut view.viewport,
-                    spans,
-                    &tab.diagnostics[..],
-                )
-            }
-        };
+        let (document, selections, tab_id, viewport, highlights, diagnostics, blocks, collapsed) =
+            match surface {
+                InputSurface::Picker => (
+                    &self.picker.as_ref()?.query,
+                    self.picker.as_ref()?.query.selections(),
+                    None,
+                    &mut field_viewport,
+                    &[][..],
+                    &[][..],
+                    &[][..],
+                    Vec::new(),
+                ),
+                InputSurface::Find(field) => (
+                    &self.find.as_ref()?.field(field).document,
+                    self.find.as_ref()?.field(field).document.selections(),
+                    None,
+                    &mut field_viewport,
+                    &[][..],
+                    &[][..],
+                    &[][..],
+                    Vec::new(),
+                ),
+                InputSurface::Editor(pane) => {
+                    let editor = self.panes.iter_mut().find(|editor| editor.id == pane)?;
+                    let view = editor.selected_view_mut()?;
+                    let tab = self.buffers.iter().find(|tab| tab.id == view.buffer)?;
+                    let text = &tab.file.document;
+                    let selections = tab.selections_in(pane);
+                    if view.folds.reveal(text, selections) {
+                        view.viewport.reveal_caret();
+                    }
+                    let (spans, blocks) = if tab.highlight_version == Some(text.version()) {
+                        (&tab.highlights[..], &tab.blocks[..])
+                    } else {
+                        (&[][..], &[][..])
+                    };
+                    (
+                        text,
+                        selections,
+                        Some(tab.id),
+                        &mut view.viewport,
+                        spans,
+                        &tab.diagnostics[..],
+                        blocks,
+                        view.folds.collapsed(text),
+                    )
+                }
+            };
         let font = font(if single_line {
             ".SystemUIFont"
         } else {
@@ -1033,17 +1204,19 @@ impl ArtStorm {
         });
         let primary = selections.primary().selection;
         let caret_line = document.line_at(primary.head);
+        let visible = VisibleRows::new(&collapsed);
+        let row_count = visible.count(document.line_count());
         let gutter = if single_line {
             px(12.0)
         } else {
             let digits = document.line_count().to_string().len().max(3);
-            px(digits as f32 * font_size * 0.65 + 26.0)
+            px(digits as f32 * font_size * 0.65 + font_size + 22.0)
         };
         let row_px = f32::from(row_height);
         let height = f32::from(bounds.size.height);
-        let max_y = (row_px * document.line_count() as f32 - height).max(0.0);
+        let max_y = (row_px * row_count as f32 - height).max(0.0);
         if viewport.reveal {
-            let top = caret_line as f32 * row_px;
+            let top = visible.row(caret_line) as f32 * row_px;
             if top < viewport.y {
                 viewport.y = top
             }
@@ -1053,16 +1226,20 @@ impl ArtStorm {
         }
         viewport.y = viewport.y.clamp(0.0, max_y);
         let first = (viewport.y / row_px).floor() as usize;
-        let end = ((viewport.y + height) / row_px).ceil() as usize;
+        let end = (((viewport.y + height) / row_px).ceil() as usize).min(row_count);
+        let first_line = visible.line(first);
+        let last_line = visible.line(end.saturating_sub(1));
         let mut rows = Vec::new();
         let marked = document.marked_range();
         let entries = selections.entries();
-        let mut selection_start = entries
-            .partition_point(|cursor| cursor.selection.range().end < document.line_start(first));
+        let mut selection_start = entries.partition_point(|cursor| {
+            cursor.selection.range().end < document.line_start(first_line)
+        });
         let mut highlight_start = 0;
         let mut layout = EditorLayout {
             bounds,
             text_left: bounds.left() + gutter,
+            fold_left: bounds.left() + gutter - px(font_size + 6.0),
             x: viewport.x,
             y: viewport.y,
             row_height,
@@ -1074,8 +1251,8 @@ impl ArtStorm {
         let diagnostics = diagnostics
             .iter()
             .filter(|diagnostic| {
-                diagnostic.range.start.line as usize <= end
-                    && diagnostic.range.end.line as usize >= first
+                diagnostic.range.start.line as usize <= last_line
+                    && diagnostic.range.end.line as usize >= first_line
             })
             .map(|diagnostic| {
                 let color = if diagnostic.severity == 1 {
@@ -1086,7 +1263,8 @@ impl ArtStorm {
                 (encoding.range(document, diagnostic.range), color)
             })
             .collect::<Vec<_>>();
-        for line in first..end.min(document.line_count()) {
+        for display_row in first..end {
+            let line = visible.line(display_row);
             let start = document.line_start(line);
             let text = document.line(line);
             let (display, tabs) = expand_tabs(&text);
@@ -1123,13 +1301,37 @@ impl ArtStorm {
                     .text_system()
                     .shape_line(number.into(), px(font_size - 1.), &[run], None)
             });
+            let folded = block_starting_on(&collapsed, line);
+            let fold = folded
+                .or_else(|| block_starting_on(blocks, line))
+                .map(|block| {
+                    let shape_marker = |label: &str, color| {
+                        window.text_system().shape_line(
+                            label.to_owned().into(),
+                            px(font_size),
+                            &[run(label.len(), &font, color)],
+                            None,
+                        )
+                    };
+                    FoldControl {
+                        block,
+                        arrow: if folded.is_some() {
+                            shape_marker("▸", theme.accent)
+                        } else {
+                            shape_marker("▾", theme.muted)
+                        },
+                        ellipsis: folded.map(|_| shape_marker(" …", theme.muted)),
+                    }
+                });
             let mut row = Row {
                 line,
+                display_row,
                 start,
                 source_len: text.len(),
                 tabs,
                 shaped,
                 number,
+                fold,
                 selections: Vec::new(),
                 carets: Vec::new(),
                 matches: Vec::new(),
@@ -1198,12 +1400,21 @@ impl ArtStorm {
     }
 }
 
+fn block_starting_on(blocks: &[RustBlock], line: usize) -> Option<RustBlock> {
+    let index = blocks.partition_point(|block| block.start_line < line);
+    blocks
+        .get(index)
+        .copied()
+        .filter(|block| block.start_line == line)
+}
+
 fn move_cursor(
     document: &Document,
     cursor: Cursor,
     motion: Motion,
     extend: bool,
     page: isize,
+    rows: &VisibleRows,
 ) -> Cursor {
     let Selection { anchor, head } = cursor.selection;
     let line = document.line_at(head);
@@ -1223,15 +1434,26 @@ fn move_cursor(
             } else {
                 direction
             };
-            let target = line
+            let target = rows
+                .row(line)
                 .saturating_add_signed(step)
-                .min(document.line_count() - 1);
+                .min(rows.count(document.line_count()) - 1);
             let column = cursor
                 .goal_column
                 .unwrap_or_else(|| multicursor::column_at(document, head));
             goal_column = Some(column);
-            multicursor::byte_at_column(document, target, column)
+            multicursor::byte_at_column(document, rows.line(target), column)
         }
+    };
+    let target_line = document.line_at(byte);
+    let target_row = rows.row(target_line);
+    let visible_line = rows.line(target_row);
+    let byte = if target_line == visible_line {
+        byte
+    } else if matches!(motion, Motion::Right) {
+        document.line_start(rows.line(target_row + 1))
+    } else {
+        document.line_start(visible_line) + document.line(visible_line).len()
     };
     Cursor {
         selection: Selection {
@@ -1251,6 +1473,34 @@ fn shift_choice(selected: usize, count: usize, direction: isize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_moves_between_visible_lines_at_a_fold() {
+        let document = Document::new("{\n    hidden();\n}\nnext();");
+        let close = document.line_start(2);
+        let rows = VisibleRows::new(&[RustBlock {
+            open: 0,
+            close,
+            start_line: 0,
+            end_line: 2,
+        }]);
+        let header_end = Selection::caret(1).into();
+        let close_start = Selection::caret(close).into();
+        assert_eq!(
+            move_cursor(&document, header_end, Motion::Right, false, 1, &rows),
+            close_start
+        );
+        assert_eq!(
+            move_cursor(&document, close_start, Motion::Left, false, 1, &rows),
+            header_end
+        );
+        assert_eq!(
+            move_cursor(&document, header_end, Motion::Lines(1), false, 1, &rows)
+                .selection
+                .head,
+            close + 1
+        );
+    }
 
     #[test]
     fn control_click_adds_a_primary_cursor_only_in_the_editor() {
@@ -1458,10 +1708,16 @@ fn paint_layout(
     cx: &mut App,
 ) {
     for row in &layout.rows {
-        let origin = layout.origin(row.line);
+        let origin = layout.origin(row);
         if let Some(number) = &row.number {
-            let at = point(layout.text_left - px(15.) - number.width, origin.y);
+            let at = point(layout.fold_left - px(4.) - number.width, origin.y);
             let _ = number.paint(at, layout.row_height, TextAlign::Left, None, window, cx);
+        }
+        if let Some(fold) = &row.fold {
+            let at = point(layout.fold_left, origin.y);
+            let _ = fold
+                .arrow
+                .paint(at, layout.row_height, TextAlign::Left, None, window, cx);
         }
     }
     let left = layout.text_left - px(3.);
@@ -1474,7 +1730,7 @@ fn paint_layout(
     );
     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
         for row in &layout.rows {
-            let origin = layout.origin(row.line);
+            let origin = layout.origin(row);
             if row.line == layout.primary_line && layout.tab_id.is_some() {
                 let bounds = Bounds::new(
                     point(left, origin.y),
@@ -1506,6 +1762,10 @@ fn paint_layout(
             let _ = row
                 .shaped
                 .paint(origin, layout.row_height, TextAlign::Left, None, window, cx);
+            if let Some(ellipsis) = row.fold.as_ref().and_then(|fold| fold.ellipsis.as_ref()) {
+                let at = point(origin.x + row.shaped.width, origin.y);
+                let _ = ellipsis.paint(at, layout.row_height, TextAlign::Left, None, window, cx);
+            }
             for &(a, b, color) in &row.marks {
                 let bounds = Bounds::new(
                     point(origin.x + a.min(b), origin.y + layout.row_height - px(3.0)),
