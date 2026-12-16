@@ -1,3 +1,6 @@
+pub mod git;
+pub mod search;
+
 use std::{
     borrow::Cow,
     fs,

@@ -10,8 +10,8 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use editor_core::{Document, Snapshot};
-use lsp_types::{Position, Range as LspRange};
+use editor_core::{Document, Selection, Snapshot};
+use lsp_types::{Position, Range as LspRange, TextEdit};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -81,10 +81,11 @@ pub struct Location {
     pub position: Position,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Request {
     Definition,
     Completion,
+    Formatting,
 }
 
 pub enum Event {
@@ -107,10 +108,16 @@ pub enum Event {
         caret: usize,
         items: Vec<Completion>,
     },
+    Formatting {
+        uri: String,
+        version: u64,
+        edits: Vec<TextEdit>,
+    },
     RequestError {
         uri: String,
         version: u64,
         caret: usize,
+        kind: Request,
         message: String,
     },
 }
@@ -413,15 +420,24 @@ fn send_command(
             pending.retain(|_, query| query.uri != uri);
         }
         Message::Request(query) => {
-            let method = match query.kind {
-                Request::Definition => "textDocument/definition",
-                Request::Completion => "textDocument/completion",
+            let (method, params) = match query.kind {
+                Request::Definition | Request::Completion => (
+                    match query.kind {
+                        Request::Definition => "textDocument/definition",
+                        _ => "textDocument/completion",
+                    },
+                    json!({"textDocument":{"uri":query.uri},"position":query.position}),
+                ),
+                Request::Formatting => (
+                    "textDocument/formatting",
+                    json!({"textDocument":{"uri":query.uri},"options":{"tabSize":4,"insertSpaces":true}}),
+                ),
             };
             write_message(
                 input,
                 json!({
                     "jsonrpc":"2.0","id":*next_id,"method":method,
-                    "params":{"textDocument":{"uri":query.uri},"position":query.position}
+                    "params":params
                 }),
             )?;
             pending.insert(*next_id, query);
@@ -468,6 +484,7 @@ fn response(query: Query, value: Value) -> Event {
             uri,
             version,
             caret,
+            kind,
             message: message.to_owned(),
         };
     }
@@ -502,7 +519,98 @@ fn response(query: Query, value: Value) -> Event {
                 items,
             }
         }
+        Request::Formatting => {
+            let edits = if result.is_null() {
+                Ok(Vec::new())
+            } else {
+                serde_json::from_value(result.clone())
+            };
+            match edits {
+                Ok(edits) => Event::Formatting {
+                    uri,
+                    version,
+                    edits,
+                },
+                Err(error) => Event::RequestError {
+                    uri,
+                    version,
+                    caret,
+                    kind,
+                    message: format!("Некорректный ответ форматирования: {error}"),
+                },
+            }
+        }
     }
+}
+
+/// Applies the server response as one editor operation so undo restores the entire document.
+pub fn apply_formatting(
+    document: &mut Document,
+    encoding: Encoding,
+    edits: Vec<TextEdit>,
+) -> Result<bool> {
+    let mut edits = edits
+        .into_iter()
+        .map(|edit| {
+            let start = encoding.byte(document, edit.range.start);
+            let end = encoding.byte(document, edit.range.end);
+            if start > end
+                || encoding.position(document, start) != edit.range.start
+                || encoding.position(document, end) != edit.range.end
+            {
+                bail!("Некорректный диапазон форматирования");
+            }
+            Ok((
+                start..end,
+                edit.new_text.replace("\r\n", "\n").replace('\r', "\n"),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    edits.sort_by_key(|(range, _)| (range.start, range.end));
+    let Some((first, _)) = edits.first() else {
+        return Ok(false);
+    };
+    let start = first.start;
+    let mut end = start;
+    let mut replacement = String::new();
+    let original = document.selection();
+    let mut anchor = None;
+    let mut head = None;
+    for (range, text) in edits {
+        if range.start < end {
+            bail!("Пересекающиеся правки форматирования");
+        }
+        replacement.push_str(&document.slice(end..range.start));
+        let output_start = start + replacement.len();
+        for (byte, mapped) in [(original.anchor, &mut anchor), (original.head, &mut head)] {
+            if mapped.is_none() && byte < range.end {
+                *mapped = Some(if byte < range.start {
+                    output_start - (range.start - byte).min(output_start)
+                } else {
+                    let mut offset = (byte - range.start).min(text.len());
+                    while !text.is_char_boundary(offset) {
+                        offset -= 1;
+                    }
+                    output_start + offset
+                });
+            }
+        }
+        replacement.push_str(&text);
+        end = range.end;
+    }
+    if document.slice(start..end) == replacement {
+        return Ok(false);
+    }
+    let output_end = start + replacement.len();
+    document.replace_and_select(
+        start..end,
+        &replacement,
+        Selection {
+            anchor: anchor.unwrap_or_else(|| output_end + original.anchor.saturating_sub(end)),
+            head: head.unwrap_or_else(|| output_end + original.head.saturating_sub(end)),
+        },
+    );
+    Ok(true)
 }
 
 fn location(item: &Value) -> Option<Location> {
@@ -621,7 +729,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires rust-analyzer with rust-src"]
+    #[ignore = "requires rust-analyzer with rust-src and rustfmt"]
     fn rust_analyzer_serves_definition_completion_and_diagnostics() -> Result<()> {
         use std::{fs, time::Instant};
 
@@ -651,6 +759,7 @@ mod tests {
         let mut definition = false;
         let mut completion = false;
         let mut diagnostic = false;
+        let mut formatting = false;
         let deadline = Instant::now() + Duration::from_secs(90);
         let mut next_request = Instant::now();
         while Instant::now() < deadline {
@@ -670,10 +779,22 @@ mod tests {
                     Event::Diagnostics { items, .. } => {
                         diagnostic |= items.iter().any(|item| item.severity == 1);
                     }
+                    Event::Formatting { edits, .. } if !edits.is_empty() => {
+                        let mut formatted = Document::new(text);
+                        formatting = apply_formatting(&mut formatted, encoding.unwrap(), edits)?;
+                        assert!(
+                            formatted
+                                .snapshot()
+                                .text()
+                                .contains("\n    let x: bool = greeting();\n")
+                        );
+                        formatted.undo();
+                        assert_eq!(formatted.snapshot().text(), text);
+                    }
                     _ => {}
                 }
             }
-            if definition && completion && diagnostic {
+            if definition && completion && diagnostic && formatting {
                 return Ok(());
             }
             if Instant::now() >= next_request
@@ -685,12 +806,44 @@ mod tests {
                 if !completion {
                     client.request(uri.clone(), &document, encoding, Request::Completion);
                 }
+                if !formatting {
+                    client.request(uri.clone(), &document, encoding, Request::Formatting);
+                }
                 next_request = Instant::now() + Duration::from_secs(1);
             }
             thread::sleep(Duration::from_millis(100));
         }
         bail!(
-            "rust-analyzer results: definition={definition}, completion={completion}, diagnostic={diagnostic}"
+            "rust-analyzer results: definition={definition}, completion={completion}, diagnostic={diagnostic}, formatting={formatting}"
         );
+    }
+
+    #[test]
+    fn formatting_applies_unicode_edits_as_one_undo_and_rejects_overlaps() -> Result<()> {
+        let mut doc = Document::new("🦀 a  b!");
+        doc.select(Selection::caret(doc.len()));
+        let edit = |start, end, text: &str| TextEdit {
+            range: LspRange::new(Position::new(0, start), Position::new(0, end)),
+            new_text: text.to_owned(),
+        };
+        assert!(apply_formatting(
+            &mut doc,
+            Encoding::Utf16,
+            vec![edit(7, 8, "?"), edit(4, 6, " ")]
+        )?);
+        assert_eq!(doc.snapshot().text(), "🦀 a b?");
+        assert_eq!(doc.selection(), Selection::caret(doc.len()));
+        doc.undo();
+        assert_eq!(doc.snapshot().text(), "🦀 a  b!");
+        assert!(
+            apply_formatting(
+                &mut doc,
+                Encoding::Utf16,
+                vec![edit(3, 5, "x"), edit(4, 6, "y")]
+            )
+            .is_err()
+        );
+        assert_eq!(doc.snapshot().text(), "🦀 a  b!");
+        Ok(())
     }
 }

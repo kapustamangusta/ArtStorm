@@ -2,11 +2,16 @@ use std::path::Path;
 
 use editor_language::HighlightKind;
 use gpui::{
-    Context, Div, FontWeight, Hsla, Render, Stateful, Window, div, img, prelude::*, px, rgb,
-    uniform_list,
+    Context, Div, FontWeight, Hsla, ListHorizontalSizingBehavior, Render, Stateful, Window, div,
+    img, prelude::*, px, rgb, uniform_list,
 };
 
-use crate::{ArtStorm, editor, project::basename};
+use crate::{
+    ArtStorm, PickerMode, PickerResult,
+    editor::{self, InputSurface},
+    find::{FindBar, FindField},
+    project::basename,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
@@ -17,6 +22,8 @@ pub(crate) struct Palette {
     pub warning: Hsla,
     pub current_line: Hsla,
     pub selection: Hsla,
+    pub find_match: Hsla,
+    pub find_current: Hsla,
     editor: Hsla,
     toolbar: Hsla,
     sidebar: Hsla,
@@ -37,6 +44,8 @@ impl Palette {
             warning: choose(0xf5bc78, 0x87561f),
             current_line: choose(0x1a252a, 0xe8f0eb),
             selection: choose(0x32574f, 0xc9e1d6),
+            find_match: choose(0x4e3f2a, 0xf6e9bf),
+            find_current: choose(0x75532d, 0xf3d38c),
             editor: choose(0x151e22, 0xfafbf7),
             toolbar: choose(0x1d282d, 0xe9efea),
             sidebar: choose(0x1a2429, 0xf0f3ee),
@@ -66,7 +75,11 @@ impl Render for ArtStorm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Palette::new(self.dark);
         let root = div()
-            .key_context("ArtStorm")
+            .key_context(if matches!(self.input_surface(), InputSurface::Find(_)) {
+                "ArtStorm FindInput"
+            } else {
+                "ArtStorm"
+            })
             .track_focus(&self.focus)
             .relative()
             .flex()
@@ -131,9 +144,14 @@ impl ArtStorm {
                         cx.listener(|view, _, window, cx| view.choose_path(false, window, cx)),
                     ))
                     .child(
-                        button("quick-open", "Найти файл", "Ctrl+P", theme).on_click(
-                            cx.listener(|view, _, window, cx| view.open_picker(window, cx)),
-                        ),
+                        button("quick-open", "Найти файл", "Ctrl+P", theme).on_click(cx.listener(
+                            |view, _, window, cx| view.open_picker(PickerMode::Files, window, cx),
+                        )),
+                    )
+                    .child(
+                        button("search-text", "Поиск по тексту", "", theme).on_click(cx.listener(
+                            |view, _, window, cx| view.open_picker(PickerMode::Text, window, cx),
+                        )),
                     )
                     .child(
                         button("save", "Сохранить", "Ctrl+S", theme).on_click(
@@ -336,13 +354,16 @@ impl ArtStorm {
             .overflow_hidden()
             .child(strip);
         if self.tab().is_some() {
+            if let Some(find) = &self.find {
+                main = main.child(self.find_panel(find, theme, cx));
+            }
             main = main.child(
                 div()
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(self.canvas(false, cx))
+                    .child(self.canvas(InputSurface::Editor, cx))
                     .when(self.suggestions.is_some(), |editor| {
                         editor.child(self.completion_panel(theme, cx))
                     }),
@@ -382,10 +403,107 @@ impl ArtStorm {
                 ),
             );
         }
-        if self.show_diagnostics {
+        if self.git.is_some() {
+            main = main.child(self.git_panel(theme, cx));
+        } else if self.show_diagnostics {
             main = main.child(self.diagnostics_panel(theme, cx));
         }
         main
+    }
+
+    fn find_panel(&self, find: &FindBar, theme: Palette, cx: &mut Context<Self>) -> Div {
+        let has_matches = find
+            .matches
+            .as_ref()
+            .is_some_and(|matches| matches.len() > 0);
+        let row = || div().flex().items_center().gap_1().px_3().py_1();
+        let input = |field, label| {
+            div()
+                .flex()
+                .items_center()
+                .flex_1()
+                .min_w_0()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(90.))
+                        .flex_none()
+                        .text_color(theme.muted)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .h(px(29.))
+                        .flex_1()
+                        .min_w_0()
+                        .rounded_sm()
+                        .bg(theme.editor)
+                        .border_1()
+                        .border_color(if self.input_surface() == InputSurface::Find(field) {
+                            theme.accent
+                        } else {
+                            theme.border
+                        })
+                        .child(self.canvas(InputSurface::Find(field), cx)),
+                )
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .bg(theme.panel)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                row()
+                    .child(input(FindField::Query, "Найти"))
+                    .child(
+                        div()
+                            .w(px(98.))
+                            .flex_none()
+                            .px_2()
+                            .text_color(theme.muted)
+                            .truncate()
+                            .child(find.caption()),
+                    )
+                    .child(
+                        button("previous-find-match", "↑", "Shift+Enter", theme)
+                            .when(!has_matches, |button| button.opacity(0.45))
+                            .on_click(cx.listener(|view, _, _, cx| view.navigate_find(true, cx))),
+                    )
+                    .child(
+                        button("next-find-match", "↓", "Enter", theme)
+                            .when(!has_matches, |button| button.opacity(0.45))
+                            .on_click(cx.listener(|view, _, _, cx| view.navigate_find(false, cx))),
+                    )
+                    .child(
+                        button("close-find", "Закрыть", "Esc", theme).on_click(cx.listener(
+                            |view, _, window, cx| {
+                                view.close_find(window, cx);
+                            },
+                        )),
+                    ),
+            )
+            .when(find.replace, |panel| {
+                panel.child(
+                    row()
+                        .child(input(FindField::Replacement, "Заменить на"))
+                        .child(
+                            button("replace-find-match", "Заменить", "", theme)
+                                .when(!has_matches, |button| button.opacity(0.45))
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.replace_matches(false, window, cx)
+                                })),
+                        )
+                        .child(
+                            button("replace-all-find-matches", "Заменить все", "", theme)
+                                .when(!has_matches, |button| button.opacity(0.45))
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.replace_matches(true, window, cx)
+                                })),
+                        ),
+                )
+            })
     }
 
     fn status(&self, theme: Palette, cx: &mut Context<Self>) -> Div {
@@ -422,6 +540,21 @@ impl ArtStorm {
                     .items_center()
                     .gap_3()
                     .flex_none()
+                    .when(self.tab().is_some_and(|tab| tab.uri.is_some()), |bar| {
+                        bar.child(button("format-rust", "Форматировать", "", theme).on_click(
+                            cx.listener(|view, _, _, cx| {
+                                view.language_request(
+                                    editor_language::lsp::Request::Formatting,
+                                    cx,
+                                );
+                            }),
+                        ))
+                    })
+                    .child(
+                        button("toggle-git", "Git", "", theme).on_click(
+                            cx.listener(|view, _, window, cx| view.toggle_git(window, cx)),
+                        ),
+                    )
                     .child(
                         button(
                             "diagnostics",
@@ -440,42 +573,54 @@ impl ArtStorm {
             return div();
         };
         let start = picker.selected.saturating_sub(4);
-        let results = picker
-            .results
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(9)
-            .map(|(index, path)| {
-                let name = basename(path);
-                let folder = path
-                    .parent()
-                    .unwrap_or(Path::new(""))
-                    .to_string_lossy()
-                    .into_owned();
-                div()
-                    .id(("quick-result", index))
-                    .w_full()
-                    .h(px(31.))
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_3()
-                    .cursor_pointer()
-                    .when(index == picker.selected, |row| row.bg(theme.selection))
-                    .hover(move |style| style.bg(theme.hover))
-                    .child(div().text_color(theme.text).truncate().child(name))
-                    .child(
-                        div()
-                            .text_color(theme.muted)
-                            .text_size(px(12.))
-                            .truncate()
-                            .child(folder),
-                    )
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.open_picker_result(index, window, cx)
-                    }))
-            });
+        let results =
+            picker
+                .results
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(9)
+                .map(|(index, result)| {
+                    let (name, detail) = match result {
+                        PickerResult::File(path) => (
+                            basename(path),
+                            path.parent()
+                                .unwrap_or(Path::new(""))
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                        PickerResult::Text(hit) => (
+                            format!("{}:{}", hit.path.display(), hit.line + 1),
+                            hit.preview.clone(),
+                        ),
+                    };
+                    let row = div()
+                        .id(("quick-result", index))
+                        .w_full()
+                        .flex()
+                        .px_3()
+                        .cursor_pointer()
+                        .when(index == picker.selected, |row| row.bg(theme.selection))
+                        .hover(move |style| style.bg(theme.hover))
+                        .when(picker.mode == PickerMode::Text, |row| {
+                            row.flex_col().justify_center().h(px(43.))
+                        })
+                        .when(picker.mode == PickerMode::Files, |row| {
+                            row.items_center().gap_3().h(px(31.))
+                        })
+                        .child(div().text_color(theme.text).truncate().child(name))
+                        .child(
+                            div()
+                                .text_color(theme.muted)
+                                .text_size(px(12.))
+                                .truncate()
+                                .child(detail),
+                        )
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.open_picker_result(index, window, cx)
+                        }));
+                    row
+                });
         div()
             .absolute()
             .top_0()
@@ -489,6 +634,17 @@ impl ArtStorm {
             .occlude()
             .child(
                 div()
+                    .id("quick-picker-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.close_picker(window, cx);
+                    })),
+            )
+            .child(
+                div()
                     .w(px(570.))
                     .max_w(gpui::relative(0.89))
                     .flex()
@@ -499,6 +655,7 @@ impl ArtStorm {
                     .bg(theme.panel)
                     .shadow_lg()
                     .overflow_hidden()
+                    .occlude()
                     .child(
                         div()
                             .flex()
@@ -507,8 +664,18 @@ impl ArtStorm {
                             .px_3()
                             .h(px(31.))
                             .text_color(theme.muted)
-                            .child("Найти файл по имени")
-                            .child("Esc"),
+                            .child(if picker.mode == PickerMode::Text {
+                                "Поиск по тексту в проекте"
+                            } else {
+                                "Найти файл по имени"
+                            })
+                            .child(
+                                button("close-quick-picker", "Закрыть", "Esc", theme).on_click(
+                                    cx.listener(|view, _, window, cx| {
+                                        view.close_picker(window, cx);
+                                    }),
+                                ),
+                            ),
                     )
                     .child(
                         div()
@@ -518,20 +685,227 @@ impl ArtStorm {
                             .bg(theme.editor)
                             .border_1()
                             .border_color(theme.border)
-                            .child(self.canvas(true, cx)),
+                            .child(self.canvas(InputSurface::Picker, cx)),
                     )
-                    .child(div().flex().flex_col().py_2().children(results).when(
-                        picker.results.is_empty(),
-                        |element| {
-                            element.child(div().px_3().py_1().text_color(theme.muted).child(
-                                if self.index.is_some() {
-                                    "Нет совпадений"
-                                } else {
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .py_2()
+                            .children(results)
+                            .when(picker.results.is_empty(), |element| {
+                                let message = if self.index.is_none() {
                                     "Индексация…"
+                                } else if picker.mode == PickerMode::Text && picker.query.is_empty()
+                                {
+                                    "Введите текст с учётом регистра"
+                                } else if picker.task.is_some() {
+                                    "Поиск…"
+                                } else {
+                                    "Нет совпадений"
+                                };
+                                element.child(
+                                    div().px_3().py_1().text_color(theme.muted).child(message),
+                                )
+                            })
+                            .when(picker.truncated, |element| {
+                                element.child(
+                                    div()
+                                        .px_3()
+                                        .py_1()
+                                        .text_color(theme.muted)
+                                        .child("Показано 100 совпадений. Уточните запрос."),
+                                )
+                            }),
+                    ),
+            )
+    }
+
+    fn git_panel(&self, theme: Palette, cx: &mut Context<Self>) -> Div {
+        let panel = self.git.as_ref().unwrap();
+        let rows =
+            panel.changes.iter().enumerate().map(|(index, change)| {
+                div()
+                    .id(("git-change", index))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .h(px(27.))
+                    .flex_none()
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(theme.hover))
+                    .when(panel.selected.as_ref() == Some(&change.path), |row| {
+                        row.bg(theme.selection)
+                    })
+                    .child(
+                        div()
+                            .w(px(25.))
+                            .flex_none()
+                            .text_color(theme.warning)
+                            .child(change.status.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .child(change.path.to_string_lossy().into_owned()),
+                    )
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.select_git_change(index, window, cx)
+                    }))
+            });
+        let entity = cx.entity();
+        let count = panel.diff.as_ref().map_or(0, |diff| diff.lines().count());
+        let widest = panel.diff.as_ref().and_then(|diff| {
+            diff.lines()
+                .enumerate()
+                .max_by_key(|(_, (line, _))| {
+                    line.chars()
+                        .map(|ch| if ch == '\t' { 4 } else { 1 })
+                        .sum::<usize>()
+                })
+                .map(|(index, _)| index)
+        });
+        let diff_rows = uniform_list("git-diff-lines", count, move |range, _, cx| {
+            let Some(diff) = entity
+                .read(cx)
+                .git
+                .as_ref()
+                .and_then(|panel| panel.diff.as_ref())
+            else {
+                return vec![];
+            };
+            diff.lines()
+                .skip(range.start)
+                .take(range.len())
+                .map(|(line, heading)| {
+                    let color = match line.as_bytes().first() {
+                        Some(b'+') => theme.accent,
+                        Some(b'-') => theme.error,
+                        Some(b'@') => theme.warning,
+                        _ if heading => theme.muted,
+                        _ => theme.text,
+                    };
+                    div()
+                        .h(px(19.))
+                        .px_3()
+                        .whitespace_nowrap()
+                        .text_color(color)
+                        .child(line.replace('\t', "    "))
+                })
+                .collect()
+        })
+        .with_width_from_item(widest)
+        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+        .size_full();
+        let note = if self.tab().is_some_and(|tab| tab.file.dirty()) {
+            "Сохраните файл, чтобы увидеть правки вкладки в diff"
+        } else {
+            "Индекс и рабочая копия"
+        };
+        div()
+            .flex()
+            .flex_col()
+            .h(px(235.))
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .h(px(34.))
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Git"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_color(theme.muted)
+                            .child(note),
+                    )
+                    .child(
+                        button("refresh-git", "Обновить", "F5", theme).on_click(
+                            cx.listener(|view, _, window, cx| view.refresh_git(window, cx)),
+                        ),
+                    )
+                    .child(
+                        button("close-git", "×", "", theme).on_click(
+                            cx.listener(|view, _, window, cx| view.toggle_git(window, cx)),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("git-changes")
+                            .w(px(249.))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .overflow_y_scroll()
+                            .border_r_1()
+                            .border_color(theme.border)
+                            .children(rows)
+                            .when(!panel.status.is_empty(), |list| {
+                                list.child(
+                                    div()
+                                        .px_3()
+                                        .py_2()
+                                        .text_color(theme.muted)
+                                        .child(panel.status.clone()),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .bg(theme.editor)
+                            .when(!panel.diff_status.is_empty(), |pane| {
+                                pane.child(
+                                    div()
+                                        .px_3()
+                                        .py_2()
+                                        .text_color(theme.muted)
+                                        .child(panel.diff_status.clone()),
+                                )
+                            })
+                            .when(
+                                panel.diff.as_ref().is_some_and(|diff| diff.truncated),
+                                |pane| {
+                                    pane.child(
+                                        div()
+                                            .px_3()
+                                            .text_color(theme.warning)
+                                            .child("Большой diff показан частично"),
+                                    )
                                 },
-                            ))
-                        },
-                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .font_family(if cfg!(windows) {
+                                        "Consolas"
+                                    } else {
+                                        "DejaVu Sans Mono"
+                                    })
+                                    .text_size(px(12.))
+                                    .child(diff_rows),
+                            ),
+                    ),
             )
     }
 

@@ -11,7 +11,14 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::{ArtStorm, ui::Palette};
+use crate::{ArtStorm, find::FindField, ui::Palette};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputSurface {
+    Editor,
+    Picker,
+    Find(FindField),
+}
 
 #[derive(Default)]
 pub(crate) struct Viewport {
@@ -40,6 +47,7 @@ struct Row {
     shaped: ShapedLine,
     number: Option<ShapedLine>,
     selection: Option<(Pixels, Pixels)>,
+    matches: Vec<(Pixels, Pixels, bool)>,
     marks: Vec<(Pixels, Pixels, Hsla)>,
 }
 
@@ -130,6 +138,12 @@ enum Command {
     NextTab,
     PreviousTab,
     Picker,
+    FindText,
+    FindInFile,
+    ReplaceInFile,
+    PreviousMatch,
+    Format,
+    Git,
     Index,
     Definition,
     Complete,
@@ -140,13 +154,14 @@ enum Command {
 }
 
 macro_rules! commands {
-    ($( $action:ident => [$($key:literal),+] => $command:expr ),+ $(,)?) => {
+    ($( $action:ident => [$($key:literal),+] $(in $context:literal)? => $command:expr ),+ $(,)?) => {
         gpui::actions!(artstorm, [$($action),+]);
 
         pub(crate) fn bind_keys(cx: &mut App) {
-            cx.bind_keys([
-                $($(KeyBinding::new($key, $action, Some("ArtStorm")),)+)+
-            ]);
+            $({
+                let context = commands!(@context $($context)?);
+                cx.bind_keys([$(KeyBinding::new($key, $action, Some(context))),+]);
+            })+
         }
 
         pub(crate) fn listen(root: Div, cx: &mut Context<ArtStorm>) -> Div {
@@ -156,6 +171,8 @@ macro_rules! commands {
                 })))+
         }
     };
+    (@context $context:literal) => { $context };
+    (@context) => { "ArtStorm" };
 }
 
 commands! {
@@ -197,6 +214,12 @@ commands! {
     NextTab => ["ctrl-tab"] => Command::NextTab,
     PreviousTab => ["ctrl-shift-tab"] => Command::PreviousTab,
     Picker => ["ctrl-p"] => Command::Picker,
+    FindInFile => ["ctrl-f"] => Command::FindInFile,
+    ReplaceInFile => ["ctrl-h"] => Command::ReplaceInFile,
+    PreviousMatch => ["shift-enter"] in "ArtStorm && FindInput" => Command::PreviousMatch,
+    FindText => ["ctrl-shift-f"] => Command::FindText,
+    Format => ["ctrl-shift-i"] => Command::Format,
+    Git => ["ctrl-shift-g"] => Command::Git,
     Refresh => ["f5"] => Command::Index,
     Definition => ["f12"] => Command::Definition,
     Completion => ["ctrl-space"] => Command::Complete,
@@ -209,6 +232,7 @@ commands! {
 
 impl ArtStorm {
     fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        let surface = self.input_surface();
         match command {
             Command::Move(Motion::Lines(direction), false)
                 if self.picker.is_some() || self.suggestions.is_some() =>
@@ -236,7 +260,7 @@ impl ArtStorm {
                     }
                     if !range.is_empty() {
                         document.replace(range, "");
-                        self.changed(window, cx);
+                        self.input_changed(window, cx);
                     }
                 }
             }
@@ -247,7 +271,7 @@ impl ArtStorm {
                         anchor: 0,
                         head: document.len(),
                     });
-                    self.selection_changed(cx);
+                    self.input_selection_changed(cx);
                 }
             }
             Command::Cut | Command::Copy => {
@@ -260,7 +284,7 @@ impl ArtStorm {
                         ));
                         if matches!(command, Command::Cut) {
                             document.replace(range, "");
-                            self.changed(window, cx);
+                            self.input_changed(window, cx);
                         }
                     }
                 }
@@ -279,12 +303,22 @@ impl ArtStorm {
                         document.redo()
                     }
                     if version != document.version() {
-                        self.changed(window, cx)
+                        self.input_changed(window, cx)
                     }
                 }
             }
             Command::Enter | Command::Tab => {
-                if let Some(picker) = &self.picker {
+                if let InputSurface::Find(field) = surface {
+                    if matches!(command, Command::Enter) {
+                        self.navigate_find(false, cx);
+                    } else if self.find.as_ref().is_some_and(|find| find.replace) {
+                        let next = match field {
+                            FindField::Query => FindField::Replacement,
+                            FindField::Replacement => FindField::Query,
+                        };
+                        self.focus_find_field(next, window, cx);
+                    }
+                } else if let Some(picker) = &self.picker {
                     self.open_picker_result(picker.selected, window, cx);
                 } else if let Some(suggestions) = &self.suggestions {
                     self.accept_completion(suggestions.selected, window, cx);
@@ -298,7 +332,9 @@ impl ArtStorm {
                 }
             }
             Command::Escape => {
-                self.picker = None;
+                if !self.close_picker(window, cx) {
+                    self.close_find(window, cx);
+                }
                 self.suggestions = None;
                 cx.notify();
             }
@@ -306,9 +342,9 @@ impl ArtStorm {
             Command::OpenFile => self.choose_path(false, window, cx),
             Command::OpenFolder => self.choose_path(true, window, cx),
             Command::CloseTab => {
-                if self.picker.take().is_some() {
-                    cx.notify();
-                } else if let Some(index) = self.active {
+                if !self.close_picker(window, cx)
+                    && let Some(index) = self.active
+                {
                     self.close_tab(index, window, cx);
                 }
             }
@@ -323,12 +359,21 @@ impl ArtStorm {
                     self.select_tab((index + offset) % count, window, cx);
                 }
             }
-            Command::Picker => self.open_picker(window, cx),
-            Command::Index => self.refresh_index(window, cx),
-            Command::Definition if self.picker.is_none() => {
+            Command::Picker => self.open_picker(crate::PickerMode::Files, window, cx),
+            Command::FindText => self.open_picker(crate::PickerMode::Text, window, cx),
+            Command::FindInFile => self.open_find(false, window, cx),
+            Command::ReplaceInFile => self.open_find(true, window, cx),
+            Command::PreviousMatch => self.navigate_find(true, cx),
+            Command::Format => self.language_request(lsp::Request::Formatting, cx),
+            Command::Git => self.toggle_git(window, cx),
+            Command::Index => {
+                self.refresh_index(window, cx);
+                self.refresh_git(window, cx);
+            }
+            Command::Definition if surface == InputSurface::Editor => {
                 self.language_request(lsp::Request::Definition, cx)
             }
-            Command::Complete if self.picker.is_none() => {
+            Command::Complete if surface == InputSurface::Editor => {
                 self.language_request(lsp::Request::Completion, cx)
             }
             Command::Definition | Command::Complete => {}
@@ -359,6 +404,9 @@ impl ArtStorm {
 
     pub fn toggle_diagnostics(&mut self, cx: &mut Context<Self>) {
         self.show_diagnostics = !self.show_diagnostics;
+        if self.show_diagnostics {
+            self.git = None;
+        }
         cx.notify();
     }
 
@@ -413,8 +461,10 @@ impl ArtStorm {
             anchor: if extend { anchor } else { byte },
             head: byte,
         });
-        self.selection_changed(cx);
-        if let Some(tab) = self.tab_mut() {
+        self.input_selection_changed(cx);
+        if self.input_surface() == InputSurface::Editor
+            && let Some(tab) = self.tab_mut()
+        {
             tab.viewport.desired_column = next_column;
         }
     }
@@ -427,7 +477,7 @@ impl ArtStorm {
         }
     }
 
-    fn selection_changed(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn selection_changed(&mut self, cx: &mut Context<Self>) {
         self.suggestions = None;
         if let Some(tab) = self.tab_mut() {
             tab.viewport.reveal = true;
@@ -436,11 +486,27 @@ impl ArtStorm {
         cx.notify();
     }
 
-    pub fn changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn input_selection_changed(&mut self, cx: &mut Context<Self>) {
+        if self.input_surface() == InputSurface::Editor {
+            self.selection_changed(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn input_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        match self.input_surface() {
+            InputSurface::Editor => self.document_changed(window, cx),
+            InputSurface::Picker => self.search_picker(window, cx),
+            InputSurface::Find(FindField::Query) => self.refresh_find(window, cx),
+            InputSurface::Find(FindField::Replacement) => {}
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn document_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.selection_changed(cx);
-        if self.picker.is_some() {
-            self.search_picker(window, cx);
-        } else if let Some(tab) = self.tab_mut() {
+        if let Some(tab) = self.tab_mut() {
             tab.diagnostics.clear();
             let id = tab.id;
             if self.trace_input {
@@ -449,29 +515,66 @@ impl ArtStorm {
             }
             self.schedule_analysis(id, window, cx);
         }
+        self.refresh_find(window, cx);
     }
 
     fn valid_layout(&self) -> Option<&EditorLayout> {
-        if let Some(picker) = &self.picker {
-            self.picker_layout
+        match self.input_surface() {
+            InputSurface::Picker => self
+                .picker_layout
                 .as_ref()
-                .filter(|layout| layout.version == picker.query.version())
-        } else {
-            let tab = self.tab()?;
-            self.editor_layout.as_ref().filter(|layout| {
-                layout.version == tab.file.document.version() && layout.tab_id == Some(tab.id)
-            })
+                .filter(|layout| layout.version == self.picker.as_ref().unwrap().query.version()),
+            InputSurface::Find(field) => {
+                let field = self.find.as_ref()?.field(field);
+                field
+                    .layout
+                    .as_ref()
+                    .filter(|layout| layout.version == field.document.version())
+            }
+            InputSurface::Editor => {
+                let tab = self.tab()?;
+                self.editor_layout.as_ref().filter(|layout| {
+                    layout.version == tab.file.document.version() && layout.tab_id == Some(tab.id)
+                })
+            }
         }
     }
 
-    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn mouse_down(
+        &mut self,
+        surface: InputSurface,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.input_surface() != surface {
+            if let Some(doc) = self.input_mut() {
+                doc.commit_composition();
+            }
+            if let Some(find) = &mut self.find {
+                find.focused = match surface {
+                    InputSurface::Find(field) => Some(field),
+                    _ => None,
+                };
+            }
+            self.suggestions = None;
+            cx.notify();
+        }
         self.focus.focus(window, cx);
         self.dragging = true;
         self.pointer_select(event.position, event.modifiers.shift, event.click_count, cx);
     }
 
-    fn mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.dragging && event.pressed_button == Some(MouseButton::Left) {
+    fn mouse_move(
+        &mut self,
+        surface: InputSurface,
+        event: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dragging
+            && self.input_surface() == surface
+            && event.pressed_button == Some(MouseButton::Left)
+        {
             self.pointer_select(event.position, true, 1, cx);
         }
     }
@@ -522,7 +625,7 @@ impl ArtStorm {
             Selection::caret(byte)
         };
         document.select(selection);
-        self.selection_changed(cx);
+        self.input_selection_changed(cx);
     }
 
     fn scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -546,16 +649,16 @@ impl ArtStorm {
         }
     }
 
-    pub fn canvas(&self, picker: bool, cx: &Context<Self>) -> Div {
+    pub fn canvas(&self, surface: InputSurface, cx: &Context<Self>) -> Div {
         let view = cx.entity();
         let paint_view = view.clone();
         let theme = Palette::new(self.dark);
         let focus = self.focus.clone();
-        let input_active = (picker == self.picker.is_some()) && self.input().is_some();
+        let input_active = surface == self.input_surface() && self.input().is_some();
         let input = canvas(
             move |bounds, window, cx| {
                 view.update(cx, |view, _| {
-                    view.prepare_layout(picker, bounds, window, theme)
+                    view.prepare_layout(surface, bounds, window, theme)
                 })
             },
             move |bounds, layout, window, cx| {
@@ -575,10 +678,14 @@ impl ArtStorm {
                         window,
                         cx,
                     );
-                    paint_view.update(cx, |view, _| {
-                        if picker {
-                            view.picker_layout = Some(layout)
-                        } else {
+                    paint_view.update(cx, |view, _| match surface {
+                        InputSurface::Picker => view.picker_layout = Some(layout),
+                        InputSurface::Find(field) => {
+                            if let Some(find) = &mut view.find {
+                                find.field_mut(field).layout = Some(layout);
+                            }
+                        }
+                        InputSurface::Editor => {
                             if view
                                 .edit_started
                                 .is_some_and(|(tab_id, _)| layout.tab_id == Some(tab_id))
@@ -601,12 +708,19 @@ impl ArtStorm {
             .size_full()
             .overflow_hidden()
             .cursor(CursorStyle::IBeam)
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
-            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, event, window, cx| {
+                    view.mouse_down(surface, event, window, cx);
+                }),
+            )
+            .on_mouse_move(
+                cx.listener(move |view, event, _, cx| view.mouse_move(surface, event, cx)),
+            )
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .child(input);
-        if !picker {
+        if surface == InputSurface::Editor {
             panel = panel.on_scroll_wheel(cx.listener(Self::scroll));
         }
         panel
@@ -614,50 +728,64 @@ impl ArtStorm {
 
     fn prepare_layout(
         &mut self,
-        picker: bool,
+        surface: InputSurface,
         bounds: Bounds<Pixels>,
         window: &mut Window,
         theme: Palette,
     ) -> Option<(EditorLayout, usize)> {
-        let font_size = if picker { 14.0 } else { self.font_size };
-        let row_height = if picker {
+        let single_line = surface != InputSurface::Editor;
+        let font_size = if single_line { 14.0 } else { self.font_size };
+        let row_height = if single_line {
             bounds.size.height.max(px(24.0))
         } else {
             px(font_size + 8.0)
         };
         let encoding = self.encoding.unwrap_or_default();
-        let mut picker_viewport = Viewport {
+        let mut field_viewport = Viewport {
             reveal: true,
             ..Default::default()
         };
-        let (document, tab_id, viewport, highlights, diagnostics) = if picker {
-            (
+        let find_matches = self.find.as_ref().and_then(|find| find.matches.as_ref());
+        let (document, tab_id, viewport, highlights, diagnostics) = match surface {
+            InputSurface::Picker => (
                 &self.picker.as_ref()?.query,
                 None,
-                &mut picker_viewport,
+                &mut field_viewport,
                 &[][..],
                 &[][..],
-            )
-        } else {
-            let tab = self.tab_mut()?;
-            let text = &tab.file.document;
-            let spans = if tab.highlight_version == Some(text.version()) {
-                &tab.highlights[..]
-            } else {
-                &[]
-            };
-            (
-                text,
-                Some(tab.id),
-                &mut tab.viewport,
-                spans,
-                &tab.diagnostics[..],
-            )
+            ),
+            InputSurface::Find(field) => (
+                &self.find.as_ref()?.field(field).document,
+                None,
+                &mut field_viewport,
+                &[][..],
+                &[][..],
+            ),
+            InputSurface::Editor => {
+                let tab = self.active.and_then(|index| self.tabs.get_mut(index))?;
+                let text = &tab.file.document;
+                let spans = if tab.highlight_version == Some(text.version()) {
+                    &tab.highlights[..]
+                } else {
+                    &[][..]
+                };
+                (
+                    text,
+                    Some(tab.id),
+                    &mut tab.viewport,
+                    spans,
+                    &tab.diagnostics[..],
+                )
+            }
         };
-        let font = font(if picker { ".SystemUIFont" } else { code_font() });
+        let font = font(if single_line {
+            ".SystemUIFont"
+        } else {
+            code_font()
+        });
         let selection = document.selection();
         let caret_line = document.line_at(selection.head);
-        let gutter = if picker {
+        let gutter = if single_line {
             px(12.0)
         } else {
             let digits = document.line_count().to_string().len().max(3);
@@ -729,7 +857,7 @@ impl ArtStorm {
                 window
                     .text_system()
                     .shape_line(display.into(), px(font_size), &runs, None);
-            let number = (!picker).then(|| {
+            let number = (!single_line).then(|| {
                 let number = (line + 1).to_string();
                 let run = run(
                     number.len(),
@@ -752,9 +880,16 @@ impl ArtStorm {
                 shaped,
                 number,
                 selection: None,
+                matches: Vec::new(),
                 marks: Vec::new(),
             };
             let line_end = start + text.len();
+            if !single_line && let Some(matches) = find_matches {
+                row.matches = matches
+                    .in_line(start, line_end)
+                    .map(|(range, active)| (row.x_at(range.start), row.x_at(range.end), active))
+                    .collect();
+            }
             if selected.start < document.line_start(line + 1)
                 && selected.end > start
                 && !selected.is_empty()
@@ -938,6 +1073,20 @@ fn paint_layout(
                 );
                 window.paint_quad(fill(bounds, theme.selection));
             }
+            for &(a, b, active) in &row.matches {
+                let bounds = Bounds::new(
+                    point(origin.x + a.min(b), origin.y),
+                    size((b - a).abs().max(px(1.0)), layout.row_height),
+                );
+                window.paint_quad(fill(
+                    bounds,
+                    if active {
+                        theme.find_current
+                    } else {
+                        theme.find_match
+                    },
+                ));
+            }
             let _ = row
                 .shaped
                 .paint(origin, layout.row_height, TextAlign::Left, None, window, cx);
@@ -999,7 +1148,7 @@ impl EntityInputHandler for ArtStorm {
                 anchor: range.start,
                 head: range.end,
             });
-            self.selection_changed(cx);
+            self.input_selection_changed(cx);
         }
     }
 
@@ -1020,7 +1169,7 @@ impl EntityInputHandler for ArtStorm {
             && document.marked_range().is_some()
         {
             document.commit_composition();
-            self.changed(window, cx);
+            self.input_changed(window, cx);
         }
     }
 
@@ -1032,7 +1181,7 @@ impl EntityInputHandler for ArtStorm {
         cx: &mut Context<Self>,
     ) {
         if self.trace_input
-            && self.picker.is_none()
+            && self.input_surface() == InputSurface::Editor
             && let Some(id) = self.tab().map(|tab| tab.id)
         {
             self.edit_started
@@ -1042,7 +1191,7 @@ impl EntityInputHandler for ArtStorm {
         if let Some(document) = self.input_mut() {
             let range = replacement_range(document, range);
             document.replace(range, &text);
-            self.changed(window, cx);
+            self.input_changed(window, cx);
         }
     }
 
@@ -1058,7 +1207,7 @@ impl EntityInputHandler for ArtStorm {
         if let Some(document) = self.input_mut() {
             let range = replacement_range(document, range);
             document.update_composition(range, &text, selected);
-            self.changed(window, cx);
+            self.input_changed(window, cx);
         }
     }
 
@@ -1089,10 +1238,12 @@ impl EntityInputHandler for ArtStorm {
 impl ArtStorm {
     fn input_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
         let text = normalize(text);
-        if self.picker.is_some() && text.contains(['\n', '\t']) {
-            text.replace(['\n', '\t'], " ").into()
-        } else {
-            text
+        match self.input_surface() {
+            InputSurface::Picker if text.contains(['\n', '\t']) => {
+                text.replace(['\n', '\t'], " ").into()
+            }
+            InputSurface::Find(_) if text.contains('\n') => text.replace('\n', " ").into(),
+            _ => text,
         }
     }
 }

@@ -8,10 +8,18 @@ use std::{
 
 use editor_core::{Document, Selection};
 use editor_language::{RustSyntax, lsp};
-use editor_workspace::{FileIndex, OpenFile, SaveJob, SaveOutcome, dunce_path, normalize};
+use editor_workspace::{FileIndex, OpenFile, SaveJob, SaveOutcome, dunce_path, normalize, search};
 use gpui::{Context, PathPromptOptions, PromptLevel, Window};
 
-use crate::{ArtStorm, Picker, Suggestions, Tab, editor::Viewport};
+use crate::{ArtStorm, Picker, PickerMode, PickerResult, Suggestions, Tab, editor::Viewport};
+
+pub(crate) enum FileTarget {
+    Definition(lsp::Location),
+    Match {
+        hit: search::TextMatch,
+        query: String,
+    },
+}
 
 #[derive(Default)]
 pub(crate) struct Folder {
@@ -130,6 +138,9 @@ impl ArtStorm {
             self.index = None;
             self.tree = Folder::default();
             self.picker = None;
+            if self.git.is_some() {
+                self.git = Some(crate::git::GitPanel::default());
+            }
             self.lsp_root = None;
             self.encoding = None;
             self.language = None;
@@ -139,6 +150,7 @@ impl ArtStorm {
                 tab.diagnostics.clear();
             }
             self.ensure_language(window, cx);
+            self.refresh_git(window, cx);
         }
         self.refresh_index(window, cx);
     }
@@ -201,18 +213,16 @@ impl ArtStorm {
     pub fn open_file(
         &mut self,
         path: PathBuf,
-        target: Option<lsp::Location>,
+        target: Option<FileTarget>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let target = target.map(|target| (self.encoding.unwrap_or_default(), target.position));
         self.open_generation += 1;
         let generation = self.open_generation;
         if let Some(index) = self.tabs.iter().position(|tab| tab.file.path == path) {
             self.select_tab(index, window, cx);
-            if let Some((encoding, position)) = target {
-                let byte = encoding.byte(&self.tabs[index].file.document, position);
-                self.jump_to(byte, window, cx);
+            if let Some(target) = target {
+                self.select_target(target, cx);
             }
             return;
         }
@@ -249,9 +259,8 @@ impl ArtStorm {
                         None => (view.add_tab(file), true),
                     };
                 view.select_tab(index, window, cx);
-                if let Some((encoding, position)) = target {
-                    let byte = encoding.byte(&view.tabs[index].file.document, position);
-                    view.jump_to(byte, window, cx);
+                if let Some(target) = target {
+                    view.select_target(target, cx);
                 }
                 let id = view.tabs[index].id;
                 let existing_language = view.language.is_some();
@@ -277,6 +286,30 @@ impl ArtStorm {
         .detach();
     }
 
+    fn select_target(&mut self, target: FileTarget, cx: &mut Context<Self>) {
+        let encoding = self.encoding.unwrap_or_default();
+        let Some(tab) = self.tab_mut() else { return };
+        let doc = &mut tab.file.document;
+        let selection = match target {
+            FileTarget::Definition(target) => Selection::caret(encoding.byte(doc, target.position)),
+            FileTarget::Match { hit, query } => {
+                let line = hit.line.min(doc.line_count() - 1);
+                let start = doc.line_start(line);
+                let text = doc.line(line);
+                if text.get(hit.columns.clone()) == Some(query.as_str()) {
+                    Selection {
+                        anchor: start + hit.columns.start,
+                        head: start + hit.columns.end,
+                    }
+                } else {
+                    Selection::caret(start)
+                }
+            }
+        };
+        doc.select(selection);
+        self.selection_changed(cx);
+    }
+
     fn add_tab(&mut self, file: OpenFile) -> usize {
         let uri = if file.path.extension().is_some_and(|ext| ext == "rs") {
             lsp::file_uri(&file.path)
@@ -299,7 +332,7 @@ impl ArtStorm {
         self.tabs.len() - 1
     }
 
-    pub fn select_tab(&mut self, index: usize, _window: &Window, cx: &mut Context<Self>) {
+    pub fn select_tab(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) {
         self.open_generation += 1;
         if let Some(tab) = self.tab_mut() {
             tab.file.document.commit_composition();
@@ -307,6 +340,7 @@ impl ArtStorm {
         self.active = Some(index);
         self.picker = None;
         self.suggestions = None;
+        self.refresh_find(window, cx);
         cx.notify();
     }
 
@@ -328,22 +362,22 @@ impl ArtStorm {
             );
             cx.spawn_in(window, async move |view, cx| {
                 if answer.await == Ok(1) {
-                    let _ = view.update_in(cx, |view, _, cx| {
+                    let _ = view.update_in(cx, |view, window, cx| {
                         if let Some(index) =
                             view.tabs.iter().position(|tab| tab.id == id && !tab.saving)
                         {
-                            view.remove_tab(index, cx);
+                            view.remove_tab(index, window, cx);
                         }
                     });
                 }
             })
             .detach();
         } else {
-            self.remove_tab(index, cx);
+            self.remove_tab(index, window, cx);
         }
     }
 
-    fn remove_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn remove_tab(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) {
         let tab = self.tabs.remove(index);
         if let (Some(client), Some(uri)) = (&self.language, tab.uri) {
             client.close(uri);
@@ -358,6 +392,11 @@ impl ArtStorm {
             active => active,
         };
         self.suggestions = None;
+        if self.active.is_none() {
+            self.find = None;
+        } else {
+            self.refresh_find(window, cx);
+        }
         cx.notify();
     }
 
@@ -437,6 +476,7 @@ impl ArtStorm {
                             "Файл сохранён"
                         };
                         view.report(message, cx);
+                        view.refresh_git(window, cx);
                     }
                     Ok(SaveOutcome::Conflict(bytes)) => view.save_conflict(id, bytes, window, cx),
                     Err(error) => {
@@ -489,45 +529,117 @@ impl ArtStorm {
         .detach();
     }
 
-    pub fn open_picker(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub fn open_picker(&mut self, mode: PickerMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .picker
+            .as_ref()
+            .is_some_and(|picker| picker.mode == mode)
+        {
+            self.close_picker(window, cx);
+            return;
+        }
         if self.root.is_none() {
             self.choose_path(true, window, cx);
             return;
         }
+        self.close_find(window, cx);
         if let Some(tab) = self.tab_mut() {
             tab.file.document.commit_composition();
         }
         self.suggestions = None;
         self.picker = Some(Picker {
             query: Document::new(""),
+            mode,
             results: Vec::new(),
             selected: 0,
+            truncated: false,
+            search_token: Arc::new(()),
             task: None,
         });
+        self.focus.focus(window, cx);
         self.search_picker(window, cx);
         cx.notify();
     }
 
+    pub fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.picker.take().is_none() {
+            return false;
+        }
+        self.dragging = false;
+        self.picker_layout = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+        true
+    }
+
     pub fn search_picker(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let (Some(picker), Some(index)) = (&mut self.picker, &self.index) else {
+        let (Some(picker), Some(index), Some(root)) = (&mut self.picker, &self.index, &self.root)
+        else {
             return;
         };
         let query = picker.query.snapshot().text();
+        let mode = picker.mode;
         picker.results.clear();
         picker.selected = 0;
+        picker.truncated = false;
+        picker.search_token = Arc::new(());
+        picker.task = None;
+        if mode == PickerMode::Text && query.is_empty() {
+            return;
+        }
+        let token = Arc::downgrade(&picker.search_token);
+        let scan_token = token.clone();
         let index = index.clone();
-        let task = cx.background_executor().spawn(async move {
-            index
-                .search(&query, 100)
-                .into_iter()
-                .map(Path::to_owned)
-                .collect::<Vec<_>>()
-        });
+        let root = root.clone();
+        let buffers = if mode == PickerMode::Text {
+            self.tabs
+                .iter()
+                .filter_map(|tab| {
+                    let path = tab.file.path.strip_prefix(&root).ok()?;
+                    Some((path.to_owned(), tab.file.document.snapshot()))
+                })
+                .collect()
+        } else {
+            Default::default()
+        };
+        let executor = cx.background_executor().clone();
         picker.task = Some(cx.spawn_in(window, async move |view, cx| {
-            let results = task.await;
+            if mode == PickerMode::Text {
+                executor.timer(Duration::from_millis(120)).await;
+            }
+            let (results, truncated) = executor
+                .spawn(async move {
+                    if mode == PickerMode::Text {
+                        let results = search::search_text(&index, &root, &buffers, &query, || {
+                            scan_token.strong_count() == 0
+                        });
+                        (
+                            results
+                                .matches
+                                .into_iter()
+                                .map(PickerResult::Text)
+                                .collect(),
+                            results.truncated,
+                        )
+                    } else {
+                        (
+                            index
+                                .search(&query, 100)
+                                .into_iter()
+                                .map(|path| PickerResult::File(path.to_owned()))
+                                .collect(),
+                            false,
+                        )
+                    }
+                })
+                .await;
             let _ = view.update_in(cx, |view, _, cx| {
-                if let Some(picker) = &mut view.picker {
+                if token.strong_count() > 0
+                    && let Some(picker) = &mut view.picker
+                {
                     picker.results = results;
+                    picker.truncated = truncated;
+                    picker.task = None;
                     cx.notify();
                 }
             });
@@ -535,18 +647,25 @@ impl ArtStorm {
     }
 
     pub fn open_picker_result(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) {
-        let Some(result) = self
-            .picker
-            .as_ref()
-            .and_then(|picker| picker.results.get(index))
-        else {
+        let (Some(root), Some(picker)) = (&self.root, self.picker.as_mut()) else {
             return;
         };
-        if let Some(root) = &self.root {
-            let path = root.join(result);
-            self.picker = None;
-            self.open_file(path, None, window, cx);
+        if index >= picker.results.len() {
+            return;
         }
+        let (path, target) = match picker.results.swap_remove(index) {
+            PickerResult::File(path) => (path, None),
+            PickerResult::Text(hit) => (
+                hit.path.clone(),
+                Some(FileTarget::Match {
+                    hit,
+                    query: picker.query.snapshot().text(),
+                }),
+            ),
+        };
+        let path = root.join(path);
+        self.picker = None;
+        self.open_file(path, target, window, cx);
     }
 
     fn ensure_language(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -633,8 +752,21 @@ impl ArtStorm {
     }
 
     pub fn language_request(&mut self, kind: lsp::Request, cx: &mut Context<Self>) {
+        if kind == lsp::Request::Formatting {
+            if self.picker.is_some() {
+                return;
+            }
+            if let Some(tab) = self.tab_mut() {
+                tab.file.document.commit_composition();
+            }
+        }
         let Some(tab) = self.tab() else { return };
-        let Some(uri) = &tab.uri else { return };
+        let Some(uri) = &tab.uri else {
+            if kind == lsp::Request::Formatting {
+                self.report("Форматирование доступно для файлов Rust", cx);
+            }
+            return;
+        };
         let (Some(client), Some(encoding)) = (&self.language, self.encoding) else {
             self.report(self.language_status.clone(), cx);
             return;
@@ -681,7 +813,12 @@ impl ArtStorm {
                 target,
             } if self.query_is_current(&uri, version, caret) => {
                 if let Some(target) = target {
-                    self.open_file(target.path.clone(), Some(target), window, cx);
+                    self.open_file(
+                        target.path.clone(),
+                        Some(FileTarget::Definition(target)),
+                        window,
+                        cx,
+                    );
                 } else {
                     self.message = "Определение не найдено".to_owned();
                 }
@@ -700,17 +837,48 @@ impl ArtStorm {
                 self.suggestions =
                     (!items.is_empty()).then_some(Suggestions { items, selected: 0 });
             }
+            lsp::Event::Formatting {
+                uri,
+                version,
+                edits,
+            } if self.formatting_is_current(&uri, version) => {
+                let encoding = self.encoding.unwrap_or_default();
+                let tab = self.tab_mut().unwrap();
+                match lsp::apply_formatting(&mut tab.file.document, encoding, edits) {
+                    Ok(true) => {
+                        self.document_changed(window, cx);
+                        self.message = "Файл отформатирован".to_owned();
+                    }
+                    Ok(false) => self.message = "Форматирование не требуется".to_owned(),
+                    Err(error) => self.message = error.to_string(),
+                }
+            }
             lsp::Event::RequestError {
                 uri,
                 version,
                 caret,
+                kind,
                 message,
-            } if self.query_is_current(&uri, version, caret) => {
+            } if if kind == lsp::Request::Formatting {
+                self.formatting_is_current(&uri, version)
+            } else {
+                self.query_is_current(&uri, version, caret)
+            } =>
+            {
                 self.message = message;
             }
             _ => {}
         }
         cx.notify();
+    }
+
+    fn formatting_is_current(&self, uri: &str, version: u64) -> bool {
+        self.picker.is_none()
+            && self.tab().is_some_and(|tab| {
+                tab.uri.as_deref() == Some(uri)
+                    && tab.file.document.version() == version
+                    && tab.file.document.marked_range().is_none()
+            })
     }
 
     pub fn accept_completion(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) {
@@ -767,7 +935,7 @@ impl ArtStorm {
             }
         }
         document.replace_and_select(start..end, &replacement, Selection::caret(caret));
-        self.changed(window, cx);
+        self.document_changed(window, cx);
     }
 
     pub fn report(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {

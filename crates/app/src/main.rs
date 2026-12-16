@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod editor;
+mod find;
+mod git;
 mod project;
 mod ui;
 
@@ -12,13 +14,14 @@ use std::{
 
 use editor_core::Document;
 use editor_language::{Highlight, RustSyntax, lsp};
-use editor_workspace::{FileIndex, OpenFile};
+use editor_workspace::{FileIndex, OpenFile, search::TextMatch};
 use gpui::{
     App, AppContext, Bounds, Context, FocusHandle, Image, ImageFormat, Task, WindowBounds,
     WindowOptions, px, size,
 };
 
-use editor::{EditorLayout, Viewport};
+use editor::{EditorLayout, InputSurface, Viewport};
+use find::FindBar;
 use project::{Folder, TreeRow};
 
 const APP_ICON: &[u8] = include_bytes!("../../../assets/artstorm-256.png");
@@ -38,9 +41,23 @@ struct Tab {
 
 struct Picker {
     query: Document,
-    results: Vec<PathBuf>,
+    mode: PickerMode,
+    results: Vec<PickerResult>,
     selected: usize,
+    truncated: bool,
+    search_token: Arc<()>,
     task: Option<Task<()>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PickerMode {
+    Files,
+    Text,
+}
+
+enum PickerResult {
+    File(PathBuf),
+    Text(TextMatch),
 }
 
 struct Suggestions {
@@ -62,6 +79,8 @@ struct ArtStorm {
     tree_rows: Vec<TreeRow>,
     expanded: HashSet<PathBuf>,
     picker: Option<Picker>,
+    find: Option<FindBar>,
+    git: Option<git::GitPanel>,
     suggestions: Option<Suggestions>,
     language: Option<lsp::Client>,
     lsp_generation: u64,
@@ -96,6 +115,8 @@ impl ArtStorm {
             tree_rows: Vec::new(),
             expanded: HashSet::new(),
             picker: None,
+            find: None,
+            git: None,
             suggestions: None,
             language: None,
             lsp_generation: 0,
@@ -124,20 +145,31 @@ impl ArtStorm {
     }
 
     fn input(&self) -> Option<&Document> {
-        if let Some(picker) = &self.picker {
-            Some(&picker.query)
-        } else {
-            self.tab().map(|tab| &tab.file.document)
+        match self.input_surface() {
+            InputSurface::Editor => self.tab().map(|tab| &tab.file.document),
+            InputSurface::Picker => self.picker.as_ref().map(|picker| &picker.query),
+            InputSurface::Find(field) => self.find.as_ref().map(|find| &find.field(field).document),
         }
     }
 
     fn input_mut(&mut self) -> Option<&mut Document> {
-        if let Some(picker) = &mut self.picker {
-            Some(&mut picker.query)
+        match self.input_surface() {
+            InputSurface::Editor => self.tab_mut().map(|tab| &mut tab.file.document),
+            InputSurface::Picker => self.picker.as_mut().map(|picker| &mut picker.query),
+            InputSurface::Find(field) => self
+                .find
+                .as_mut()
+                .map(|find| &mut find.field_mut(field).document),
+        }
+    }
+
+    fn input_surface(&self) -> InputSurface {
+        if self.picker.is_some() {
+            InputSurface::Picker
+        } else if let Some(field) = self.find.as_ref().and_then(|find| find.focused) {
+            InputSurface::Find(field)
         } else {
-            self.active
-                .and_then(|index| self.tabs.get_mut(index))
-                .map(|tab| &mut tab.file.document)
+            InputSurface::Editor
         }
     }
 }
