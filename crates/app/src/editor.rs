@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use editor_core::{Cursor, Document, Selection};
-use editor_language::{Highlight, RustBlock, lsp};
+use editor_language::{BlockRange, Highlight, Language, lsp};
 use editor_workspace::normalize;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Div, ElementInputHandler,
@@ -90,7 +90,7 @@ struct Row {
 }
 
 struct FoldControl {
-    block: RustBlock,
+    block: BlockRange,
     arrow: ShapedLine,
     ellipsis: Option<ShapedLine>,
 }
@@ -153,7 +153,7 @@ impl EditorLayout {
         Some(row.byte_at(point.x - self.origin(row).x))
     }
 
-    fn fold_at(&self, point: Point<Pixels>) -> Option<RustBlock> {
+    fn fold_at(&self, point: Point<Pixels>) -> Option<BlockRange> {
         let row = self.row_at(point)?;
         let fold = row.fold.as_ref()?;
         let origin = self.origin(row);
@@ -228,7 +228,10 @@ enum Command {
 enum CommandScope {
     Global,
     File,
-    Rust,
+    Syntax,
+    LanguageServer,
+    Formatting,
+    Folding,
     Project,
     Split,
 }
@@ -236,7 +239,9 @@ enum CommandScope {
 #[derive(Default)]
 struct CommandContext {
     file: bool,
-    rust: bool,
+    language: Option<Language>,
+    server: bool,
+    formatting: bool,
     project: bool,
     split: bool,
 }
@@ -253,7 +258,10 @@ impl PaletteCommand {
         match self.scope {
             CommandScope::Global => true,
             CommandScope::File => context.file,
-            CommandScope::Rust => context.rust,
+            CommandScope::Syntax => context.language.is_some(),
+            CommandScope::LanguageServer => context.server,
+            CommandScope::Formatting => context.formatting,
+            CommandScope::Folding => context.language.is_some_and(Language::folds_braces),
             CommandScope::Project => context.project,
             CommandScope::Split => context.split,
         }
@@ -330,11 +338,11 @@ commands! {
     OpenFile => ["ctrl-o"] => Command::OpenFile; "Открыть файл", Global,
     OpenFolder => ["ctrl-shift-o"] => Command::OpenFolder; "Открыть папку", Global,
     Picker => ["ctrl-p"] => Command::Picker; "Найти файл по имени", Project,
-    FindSymbol => ["ctrl-r"] => Command::FindSymbol; "Перейти к символу в текущем файле", Rust,
+    FindSymbol => ["ctrl-r"] => Command::FindSymbol; "Перейти к символу в текущем файле", Syntax,
     FindText => ["ctrl-shift-f"] => Command::FindText; "Поиск по тексту в проекте", Project,
     FindInFile => ["ctrl-f"] => Command::FindInFile; "Поиск в текущем файле", File,
     ReplaceInFile => ["ctrl-h"] => Command::ReplaceInFile; "Поиск и замена в текущем файле", File,
-    Format => ["ctrl-shift-i"] => Command::Format; "Форматировать файл Rust", Rust,
+    Format => ["ctrl-shift-i"] => Command::Format; "Форматировать файл", Formatting,
     Git => ["ctrl-shift-g"] => Command::Git; "Переключить панель Git", Project,
     Refresh => ["f5"] => Command::Index; "Обновить дерево файлов и Git", Project,
     Save => ["ctrl-s"] => Command::Save; "Сохранить файл", File,
@@ -345,10 +353,10 @@ commands! {
     SplitDown => ["ctrl-shift-f2"] => Command::Split(SplitDirection::Down); "Разделить редактор вниз", Global,
     NextPane => ["ctrl-f3"] => Command::NextPane; "Переключить область редактора", Split,
     MergePanes => ["ctrl-shift-f3"] => Command::MergePanes; "Объединить области редактора", Split,
-    ToggleFold => ["ctrl-f4"] in "ArtStorm && EditorInput" => Command::ToggleFold; "Свернуть или развернуть блок Rust", Rust,
+    ToggleFold => ["ctrl-f4"] in "ArtStorm && EditorInput" => Command::ToggleFold; "Свернуть или развернуть блок", Folding,
     Diagnostics => ["ctrl-shift-m"] => Command::Diagnostics; "Диагностика текущего файла", File,
-    Definition => ["f12"] => Command::Definition; "Перейти к определению в Rust", Rust,
-    Completion => ["ctrl-space"] => Command::Complete; "Показать дополнения кода Rust", Rust,
+    Definition => ["f12"] => Command::Definition; "Перейти к определению", LanguageServer,
+    Completion => ["ctrl-space"] => Command::Complete; "Показать дополнения кода", LanguageServer,
     Theme => ["ctrl-shift-t"] => Command::Theme; "Переключить светлую и тёмную тему", Global,
     ZoomIn => ["ctrl-=", "ctrl-+"] => Command::Zoom(1.0); "Увеличить размер шрифта", Global,
     ZoomOut => ["ctrl--"] => Command::Zoom(-1.0); "Уменьшить размер шрифта", Global,
@@ -396,7 +404,9 @@ impl ArtStorm {
         let tab = self.tab();
         CommandContext {
             file: tab.is_some(),
-            rust: tab.is_some_and(|tab| tab.uri.is_some()),
+            language: tab.and_then(|tab| tab.language),
+            server: tab.is_some_and(|tab| tab.server_key.is_some()),
+            formatting: tab.is_some_and(|tab| self.can_format(tab)),
             project: self.root.is_some(),
             split: self.panes.len() > 1,
         }
@@ -426,8 +436,14 @@ impl ArtStorm {
             return;
         }
         self.close_picker(window, cx);
-        if matches!(entry.scope, CommandScope::File | CommandScope::Rust)
-            && let Some(find) = &mut self.find
+        if matches!(
+            entry.scope,
+            CommandScope::File
+                | CommandScope::Syntax
+                | CommandScope::LanguageServer
+                | CommandScope::Formatting
+                | CommandScope::Folding
+        ) && let Some(find) = &mut self.find
         {
             find.focused = None;
         }
@@ -674,7 +690,7 @@ impl ArtStorm {
         cx.notify();
     }
 
-    fn block_at_caret(&self) -> Option<RustBlock> {
+    fn block_at_caret(&self) -> Option<BlockRange> {
         let tab = self.tab()?;
         let document = &tab.file.document;
         let line = document.line_at(document.selection().head);
@@ -702,7 +718,7 @@ impl ArtStorm {
             .copied()
     }
 
-    fn toggle_fold(&mut self, block: RustBlock, reveal_caret: bool, cx: &mut Context<Self>) {
+    fn toggle_fold(&mut self, block: BlockRange, reveal_caret: bool, cx: &mut Context<Self>) {
         let pane = self
             .panes
             .iter_mut()
@@ -1141,7 +1157,13 @@ impl ArtStorm {
         } else {
             px(font_size + 8.0)
         };
-        let encoding = self.encoding.unwrap_or_default();
+        let encoding = if let InputSurface::Editor(pane) = surface {
+            self.pane(pane)
+                .and_then(|pane| self.buffer(pane.selected?))
+                .map_or_else(lsp::Encoding::default, |tab| self.language_encoding(tab))
+        } else {
+            lsp::Encoding::default()
+        };
         let mut field_viewport = Viewport {
             reveal: true,
             ..Default::default()
@@ -1400,7 +1422,7 @@ impl ArtStorm {
     }
 }
 
-fn block_starting_on(blocks: &[RustBlock], line: usize) -> Option<RustBlock> {
+fn block_starting_on(blocks: &[BlockRange], line: usize) -> Option<BlockRange> {
     let index = blocks.partition_point(|block| block.start_line < line);
     blocks
         .get(index)
@@ -1478,7 +1500,7 @@ mod tests {
     fn cursor_moves_between_visible_lines_at_a_fold() {
         let document = Document::new("{\n    hidden();\n}\nnext();");
         let close = document.line_start(2);
-        let rows = VisibleRows::new(&[RustBlock {
+        let rows = VisibleRows::new(&[BlockRange {
             open: 0,
             close,
             start_line: 0,
@@ -1550,8 +1572,13 @@ mod tests {
         assert_eq!(palette_commands(&file, "формат").count(), 0);
         assert_eq!(palette_commands(&file, "символ").count(), 0);
 
-        let rust = CommandContext { rust: true, ..file };
-        assert!(palette_commands(&rust, "ФОРМАТ rust").any(|entry| {
+        let rust = CommandContext {
+            language: Some(Language::Rust),
+            server: true,
+            formatting: true,
+            ..file
+        };
+        assert!(palette_commands(&rust, "ФОРМАТ").any(|entry| {
             matches!(entry.command, Command::Format) && entry.shortcut() == "Ctrl+Shift+I"
         }));
         assert!(palette_commands(&rust, "символ").any(|entry| {
@@ -1575,7 +1602,9 @@ mod tests {
     fn palette_formats_special_shortcut_keys() {
         let context = CommandContext {
             file: true,
-            rust: true,
+            language: Some(Language::Rust),
+            server: true,
+            formatting: true,
             project: true,
             split: true,
         };

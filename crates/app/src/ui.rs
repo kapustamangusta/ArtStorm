@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use editor_language::{HighlightKind, RustSymbolKind};
+use editor_language::{HighlightKind, SymbolKind};
 use gpui::{
     Context, Div, FontWeight, Hsla, ListHorizontalSizingBehavior, MouseButton, Render, Stateful,
     Window, div, img, prelude::*, px, rgb, uniform_list,
@@ -580,9 +580,11 @@ impl ArtStorm {
         });
         let problems = self.tab().map_or(0, |tab| tab.diagnostics.len());
         let text = if self.message.is_empty() {
-            &self.language_status
+            self.tab()
+                .and_then(|tab| self.language_session(tab))
+                .map_or("", |session| session.status.as_str())
         } else {
-            &self.message
+            self.message.as_str()
         };
         div()
             .flex()
@@ -597,15 +599,15 @@ impl ArtStorm {
             .border_color(theme.border)
             .text_color(theme.muted)
             .text_size(px(12.))
-            .child(div().truncate().min_w_0().child(text.clone()))
+            .child(div().truncate().min_w_0().child(text.to_owned()))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
                     .flex_none()
-                    .when(self.tab().is_some_and(|tab| tab.uri.is_some()), |bar| {
-                        bar.child(button("format-rust", "Форматировать", "", theme).on_click(
+                    .when(self.tab().is_some_and(|tab| self.can_format(tab)), |bar| {
+                        bar.child(button("format", "Форматировать", "", theme).on_click(
                             cx.listener(|view, _, window, cx| {
                                 view.language_request(
                                     editor_language::lsp::Request::Formatting,
@@ -664,18 +666,20 @@ impl ArtStorm {
                         ),
                         PickerResult::Symbol(symbol) => {
                             let kind = match symbol.kind {
-                                RustSymbolKind::Function => "Функция",
-                                RustSymbolKind::Method => "Метод",
-                                RustSymbolKind::Module => "Модуль",
-                                RustSymbolKind::Struct => "Структура",
-                                RustSymbolKind::Enum => "Перечисление",
-                                RustSymbolKind::Variant => "Вариант",
-                                RustSymbolKind::Union => "Объединение",
-                                RustSymbolKind::Trait => "Трейт",
-                                RustSymbolKind::Type => "Тип",
-                                RustSymbolKind::Constant => "Константа",
-                                RustSymbolKind::Static => "Статическая переменная",
-                                RustSymbolKind::Macro => "Макрос",
+                                SymbolKind::Function => "Функция",
+                                SymbolKind::Method => "Метод",
+                                SymbolKind::Module => "Модуль",
+                                SymbolKind::Struct => "Структура",
+                                SymbolKind::Class => "Класс",
+                                SymbolKind::Interface => "Интерфейс",
+                                SymbolKind::Enum => "Перечисление",
+                                SymbolKind::Variant => "Вариант",
+                                SymbolKind::Union => "Объединение",
+                                SymbolKind::Trait => "Трейт",
+                                SymbolKind::Type => "Тип",
+                                SymbolKind::Constant => "Константа",
+                                SymbolKind::Static => "Статическая переменная",
+                                SymbolKind::Macro => "Макрос",
                             };
                             (
                                 symbol.name.clone(),
@@ -1068,7 +1072,7 @@ impl ArtStorm {
 
     fn diagnostics_panel(&self, theme: Palette, cx: &mut Context<Self>) -> Div {
         let diagnostics = self.tab().into_iter().flat_map(|tab| {
-            let encoding = self.encoding.unwrap_or_default();
+            let encoding = self.language_encoding(tab);
             tab.diagnostics
                 .iter()
                 .enumerate()

@@ -15,6 +15,75 @@ use lsp_types::{Position, Range as LspRange, TextEdit};
 use serde_json::{Value, json};
 use url::Url;
 
+use crate::{Language, changed_bytes};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Server {
+    RustAnalyzer,
+    Pyright,
+    TypeScript,
+}
+
+impl Server {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RustAnalyzer => "rust-analyzer",
+            Self::Pyright => "pyright-langserver",
+            Self::TypeScript => "typescript-language-server",
+        }
+    }
+
+    pub fn executable_variable(self) -> &'static str {
+        match self {
+            Self::RustAnalyzer => "ARTSTORM_RUST_ANALYZER",
+            Self::Pyright => "ARTSTORM_PYRIGHT",
+            Self::TypeScript => "ARTSTORM_TYPESCRIPT_LANGUAGE_SERVER",
+        }
+    }
+
+    fn command(self) -> Command {
+        let configured = std::env::var_os(self.executable_variable());
+        #[cfg(windows)]
+        let configured = configured.or_else(|| self.npm_entry().map(PathBuf::into_os_string));
+        let executable = configured.unwrap_or_else(|| self.name().into());
+        let mut command = if Path::new(&executable)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| matches!(ext, "js" | "mjs" | "cjs"))
+        {
+            let mut command = Command::new("node");
+            command.arg(executable);
+            command
+        } else {
+            Command::new(executable)
+        };
+        if self != Self::RustAnalyzer {
+            command.arg("--stdio");
+        }
+        command
+    }
+
+    #[cfg(windows)]
+    fn npm_entry(self) -> Option<PathBuf> {
+        let entry = match self {
+            Self::RustAnalyzer => return None,
+            Self::Pyright => "pyright/langserver.index.js",
+            Self::TypeScript => "typescript-language-server/lib/cli.mjs",
+        };
+        let shim = format!("{}.cmd", self.name());
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .filter(|dir| dir.is_absolute() && dir.join(&shim).is_file())
+            .map(|dir| {
+                if dir.ends_with(".bin") {
+                    dir.parent().unwrap().join(entry)
+                } else {
+                    dir.join("node_modules").join(entry)
+                }
+            })
+            .find(|path| path.is_file())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Encoding {
     Utf8,
@@ -89,7 +158,7 @@ pub enum Request {
 }
 
 pub enum Event {
-    Ready(Encoding),
+    Ready(Capabilities),
     Failed(String),
     Diagnostics {
         uri: String,
@@ -125,8 +194,14 @@ pub enum Event {
     },
 }
 
+#[derive(Clone, Copy)]
+pub struct Capabilities {
+    pub encoding: Encoding,
+    pub formatting: bool,
+}
+
 enum Message {
-    Open(String, Snapshot),
+    Open(String, Language, Snapshot),
     Change(String, Snapshot),
     Save(String),
     Close(String),
@@ -150,20 +225,20 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn start(root: PathBuf) -> (Self, async_channel::Receiver<Event>) {
+    pub fn start(root: PathBuf, server: Server) -> (Self, async_channel::Receiver<Event>) {
         let (sender, messages) = mpsc::channel();
         let (events, receiver) = async_channel::unbounded();
         let incoming = sender.clone();
         thread::spawn(move || {
-            if let Err(error) = run(root, messages, incoming, &events) {
+            if let Err(error) = run(root, server, messages, incoming, &events) {
                 let _ = events.send_blocking(Event::Failed(format!("{error:#}")));
             }
         });
         (Self { sender }, receiver)
     }
 
-    pub fn open(&self, uri: String, snapshot: Snapshot) {
-        let _ = self.sender.send(Message::Open(uri, snapshot));
+    pub fn open(&self, uri: String, language: Language, snapshot: Snapshot) {
+        let _ = self.sender.send(Message::Open(uri, language, snapshot));
     }
 
     pub fn change(&self, uri: String, snapshot: Snapshot) {
@@ -208,16 +283,24 @@ pub fn file_uri(path: &Path) -> Option<String> {
     Url::from_file_path(path).ok().map(|url| url.to_string())
 }
 
+fn uri_path(uri: &str) -> Option<PathBuf> {
+    Url::parse(uri).ok()?.to_file_path().ok()
+}
+
+fn paths_match(left: &Path, right: &Path) -> bool {
+    left == right || cfg!(windows) && left.as_os_str().eq_ignore_ascii_case(right.as_os_str())
+}
+
 fn run(
     root: PathBuf,
+    server: Server,
     messages: Receiver<Message>,
     incoming: Sender<Message>,
     events: &async_channel::Sender<Event>,
 ) -> Result<()> {
     let root_uri = file_uri(&root).ok_or_else(|| anyhow!("Неверный путь рабочей папки"))?;
-    let executable =
-        std::env::var_os("ARTSTORM_RUST_ANALYZER").unwrap_or_else(|| "rust-analyzer".into());
-    let mut command = Command::new(executable);
+    let server_name = server.name();
+    let mut command = server.command();
     command
         .current_dir(&root)
         .stdin(Stdio::piped())
@@ -228,16 +311,19 @@ fn run(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let mut child = command
-        .spawn()
-        .context("Не удалось запустить rust-analyzer")?;
+    let mut child = command.spawn().with_context(|| {
+        format!(
+            "Не удалось запустить {server_name}. Проверьте PATH или {}",
+            server.executable_variable()
+        )
+    })?;
     let mut output = BufReader::new(child.stdout.take().unwrap());
     thread::spawn(move || {
         loop {
             let message = match read_message(&mut output) {
                 Ok(value) => Message::Incoming(value),
                 Err(error) => {
-                    let _ = incoming.send(Message::ReadError(format!("rust-analyzer: {error:#}")));
+                    let _ = incoming.send(Message::ReadError(format!("{server_name}: {error:#}")));
                     break;
                 }
             };
@@ -251,7 +337,7 @@ fn run(
         .file_name()
         .unwrap_or(root.as_os_str())
         .to_string_lossy();
-    let result = serve(&mut input, &messages, events, root_uri, &name);
+    let result = serve(&mut input, &messages, events, root_uri, &name, server_name);
     drop(input);
     let _ = child.kill();
     let _ = child.wait();
@@ -264,6 +350,7 @@ fn serve(
     events: &async_channel::Sender<Event>,
     root: String,
     name: &str,
+    server_name: &str,
 ) -> Result<()> {
     write_message(
         input,
@@ -286,11 +373,13 @@ fn serve(
             }
         }),
     )?;
-    let mut opened = HashMap::<String, u64>::new();
+    let mut opened = HashMap::new();
     let mut pending = HashMap::<u64, Query>::new();
     let mut waiting = Vec::new();
     let mut next_id = 2;
     let mut ready = false;
+    let mut encoding = Encoding::default();
+    let mut incremental = false;
     loop {
         let message = if ready {
             messages.recv().ok()
@@ -298,7 +387,7 @@ fn serve(
             match messages.recv_timeout(Duration::from_secs(30)) {
                 Ok(message) => Some(message),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    bail!("rust-analyzer не ответил на initialize")
+                    bail!("{server_name} не ответил на initialize")
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => None,
             }
@@ -356,65 +445,129 @@ fn serve(
                 } else if let Some(id) = value["id"].as_u64() {
                     if id == 1 && !ready {
                         if let Some(error) = value.get("error") {
-                            bail!("Инициализация rust-analyzer: {error}");
+                            bail!("Инициализация {server_name}: {error}");
                         }
-                        let encoding =
-                            match value["result"]["capabilities"]["positionEncoding"].as_str() {
-                                Some("utf-8") => Encoding::Utf8,
-                                Some("utf-32") => Encoding::Utf32,
-                                _ => Encoding::Utf16,
-                            };
+                        let capabilities = &value["result"]["capabilities"];
+                        encoding = match capabilities["positionEncoding"].as_str() {
+                            Some("utf-8") => Encoding::Utf8,
+                            Some("utf-32") => Encoding::Utf32,
+                            _ => Encoding::Utf16,
+                        };
+                        let sync = &capabilities["textDocumentSync"];
+                        incremental = sync.as_u64().or_else(|| sync["change"].as_u64()) == Some(2);
+                        let formatting = capabilities["documentFormattingProvider"]
+                            .as_bool()
+                            .unwrap_or_else(|| {
+                                capabilities["documentFormattingProvider"].is_object()
+                            });
                         notify(input, "initialized", json!({}))?;
                         ready = true;
-                        let _ = events.send_blocking(Event::Ready(encoding));
+                        let _ = events.send_blocking(Event::Ready(Capabilities {
+                            encoding,
+                            formatting,
+                        }));
                         for command in waiting.drain(..) {
-                            send_command(input, command, &mut opened, &mut pending, &mut next_id)?;
+                            send_command(
+                                input,
+                                command,
+                                &mut opened,
+                                &mut pending,
+                                &mut next_id,
+                                encoding,
+                                incremental,
+                            )?;
                         }
                     } else if let Some(query) = pending.remove(&id) {
                         let _ = events.send_blocking(response(query, value));
                     }
                 }
             }
-            command if ready => {
-                send_command(input, command, &mut opened, &mut pending, &mut next_id)?
-            }
+            command if ready => send_command(
+                input,
+                command,
+                &mut opened,
+                &mut pending,
+                &mut next_id,
+                encoding,
+                incremental,
+            )?,
             command => waiting.push(command),
         }
     }
     Ok(())
 }
 
+struct OpenDocument {
+    path: Option<PathBuf>,
+    version: u64,
+    text: Option<String>,
+}
+
+fn end_position(text: &str, encoding: Encoding) -> Position {
+    let line = text.bytes().filter(|&byte| byte == b'\n').count();
+    let last = text.rsplit('\n').next().unwrap_or_default();
+    let column = match encoding {
+        Encoding::Utf8 => last.len(),
+        Encoding::Utf16 => last.encode_utf16().count(),
+        Encoding::Utf32 => last.chars().count(),
+    };
+    Position::new(line as u32, column as u32)
+}
+
 fn send_command(
     input: &mut ChildStdin,
     message: Message,
-    opened: &mut HashMap<String, u64>,
+    opened: &mut HashMap<String, OpenDocument>,
     pending: &mut HashMap<u64, Query>,
     next_id: &mut u64,
+    encoding: Encoding,
+    incremental: bool,
 ) -> Result<()> {
     match message {
-        Message::Open(uri, snapshot) => {
+        Message::Open(uri, language, snapshot) => {
+            let text = snapshot.text();
+            let path = uri_path(&uri);
             notify(
                 input,
                 "textDocument/didOpen",
                 json!({
-                    "textDocument":{"uri":uri,"languageId":"rust","version":snapshot.version,"text":snapshot.text()}
+                    "textDocument":{"uri":uri,"languageId":language.id(),"version":snapshot.version,"text":text}
                 }),
             )?;
-            opened.insert(uri, snapshot.version);
+            opened.insert(
+                uri,
+                OpenDocument {
+                    path,
+                    version: snapshot.version,
+                    text: incremental.then_some(text),
+                },
+            );
         }
         Message::Change(uri, snapshot) => {
-            if let Some(version) = opened.get_mut(&uri)
-                && *version < snapshot.version
+            if let Some(document) = opened.get_mut(&uri)
+                && document.version < snapshot.version
             {
+                let text = snapshot.text();
+                let change = if let Some(previous) = &document.text {
+                    let (old, new) = changed_bytes(previous, &text);
+                    let range = LspRange::new(
+                        end_position(&previous[..old.start], encoding),
+                        end_position(&previous[..old.end], encoding),
+                    );
+                    json!({"range":range, "text":&text[new]})
+                } else {
+                    json!({"text":text})
+                };
                 notify(
                     input,
                     "textDocument/didChange",
                     json!({
                         "textDocument":{"uri":uri,"version":snapshot.version},
-                        "contentChanges":[{"text":snapshot.text()}]
+                        "contentChanges":[change]
                     }),
                 )?;
-                *version = snapshot.version;
+                document.version = snapshot.version;
+                document.text = incremental.then_some(text);
             }
         }
         Message::Save(uri) => notify(
@@ -460,11 +613,26 @@ fn send_command(
     Ok(())
 }
 
-fn diagnostics(params: &Value, opened: &HashMap<String, u64>) -> Option<Event> {
-    let uri = params["uri"].as_str()?.to_owned();
-    let version = params["version"]
-        .as_u64()
-        .or_else(|| opened.get(&uri).copied())?;
+fn diagnostics(params: &Value, opened: &HashMap<String, OpenDocument>) -> Option<Event> {
+    let reported = params["uri"].as_str()?;
+    let (uri, document) = opened.get_key_value(reported).or_else(|| {
+        let path = uri_path(reported)?;
+        if let Some(exact) = opened
+            .iter()
+            .find(|(_, document)| document.path.as_deref() == Some(&path))
+        {
+            return Some(exact);
+        }
+        let mut matches = opened.iter().filter(|(_, document)| {
+            document
+                .path
+                .as_deref()
+                .is_some_and(|opened| paths_match(opened, &path))
+        });
+        let matched = matches.next()?;
+        matches.next().is_none().then_some(matched)
+    })?;
+    let version = params["version"].as_u64().unwrap_or(document.version);
     let items = params["diagnostics"]
         .as_array()?
         .iter()
@@ -477,7 +645,7 @@ fn diagnostics(params: &Value, opened: &HashMap<String, u64>) -> Option<Event> {
         })
         .collect();
     Some(Event::Diagnostics {
-        uri,
+        uri: uri.clone(),
         version,
         items,
     })
@@ -602,7 +770,7 @@ fn location(item: &Value) -> Option<Location> {
     let uri = item["targetUri"]
         .as_str()
         .or_else(|| item["uri"].as_str())?;
-    let path = Url::parse(uri).ok()?.to_file_path().ok()?;
+    let path = uri_path(uri)?;
     let range = item
         .get("targetSelectionRange")
         .or_else(|| item.get("range"))?;
@@ -714,6 +882,134 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn diagnostics_keep_the_opened_uri_when_the_server_recodes_it() {
+        let opened_uri = "file:///C:/Work/%23!project/main.py";
+        let opened = HashMap::from([(
+            opened_uri.to_owned(),
+            OpenDocument {
+                path: uri_path(opened_uri),
+                version: 3,
+                text: None,
+            },
+        )]);
+        let event = diagnostics(
+            &json!({
+                "uri": "file:///c%3A/work/%23%21project/main.py",
+                "diagnostics": [],
+            }),
+            &opened,
+        )
+        .unwrap();
+        assert!(matches!(event, Event::Diagnostics { uri, version: 3, .. } if uri == opened_uri));
+    }
+
+    #[test]
+    #[ignore = "requires Pyright and TypeScript Language Server with TypeScript"]
+    fn web_and_python_servers_follow_unsaved_edits() -> Result<()> {
+        use std::{fs, time::Instant};
+
+        use editor_core::Selection;
+
+        for (language, extension, declaration, initial, updated) in [
+            (
+                Language::Python,
+                "py",
+                "def greeting() -> str:\n    return 'hello'\n",
+                "# 🦀",
+                "# 🦀\nfrom defs import greeting\nresult: int = greeting()\ngre\n",
+            ),
+            (
+                Language::JavaScript,
+                "js",
+                "export function greeting() { return 'hello'; }\n",
+                "// 🦀",
+                "// 🦀\nimport {greeting} from './defs.js';\n/** @type {number} */\nconst result=greeting();\ngre;\n",
+            ),
+            (
+                Language::TypeScript,
+                "ts",
+                "export function greeting(): string { return 'hello'; }\n",
+                "// 🦀",
+                "// 🦀\nimport {greeting} from './defs';\nconst result:number=greeting();\ngre;\n",
+            ),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path().to_owned();
+            let defs = root.join(format!("defs.{extension}"));
+            let main = root.join(format!("main.{extension}"));
+            fs::write(&defs, declaration)?;
+            fs::write(&main, initial)?;
+            fs::write(
+                root.join("tsconfig.json"),
+                r#"{"compilerOptions":{"allowJs":true,"checkJs":true,"strict":true},"include":["*.js","*.ts"]}"#,
+            )?;
+            let uri = file_uri(&main).context("Could not encode fixture path")?;
+            let mut document = Document::new(initial);
+            let (client, events) = Client::start(root, language.server());
+            client.open(uri.clone(), language, document.snapshot());
+
+            let mut capabilities = None::<Capabilities>;
+            let (mut definition, mut completion, mut diagnostic) = (false, false, false);
+            let mut formatting = language == Language::Python;
+            let mut next_request = Instant::now();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < deadline {
+                while let Ok(event) = events.try_recv() {
+                    match event {
+                        Event::Ready(value) => {
+                            capabilities = Some(value);
+                            document.replace(0..document.len(), updated);
+                            client.change(uri.clone(), document.snapshot());
+                        }
+                        Event::Failed(error) => bail!("{}: {error}", language.id()),
+                        Event::Definition {
+                            target: Some(target),
+                            ..
+                        } => definition |= paths_match(&target.path, &defs),
+                        Event::Completion { items, .. } => {
+                            completion |= items.iter().any(|item| item.label == "greeting")
+                        }
+                        Event::Diagnostics { version, items, .. } => {
+                            diagnostic |=
+                                version == 1 && items.iter().any(|item| item.severity == 1)
+                        }
+                        Event::Formatting { edits, .. } => formatting |= !edits.is_empty(),
+                        _ => {}
+                    }
+                }
+                if definition && completion && diagnostic && formatting {
+                    break;
+                }
+                if let Some(capabilities) = capabilities
+                    && Instant::now() >= next_request
+                {
+                    let encoding = capabilities.encoding;
+                    if !definition {
+                        document.select(Selection::caret(updated.rfind("greeting").unwrap() + 3));
+                        client.request(uri.clone(), &document, encoding, Request::Definition, 0);
+                    }
+                    if !completion {
+                        document.select(Selection::caret(updated.rfind("gre").unwrap() + 3));
+                        client.request(uri.clone(), &document, encoding, Request::Completion, 0);
+                    }
+                    if !formatting && capabilities.formatting {
+                        client.request(uri.clone(), &document, encoding, Request::Formatting, 0);
+                    }
+                    next_request = Instant::now() + Duration::from_millis(750);
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert!(
+                definition && completion && diagnostic && formatting,
+                "{}: definition={definition}, completion={completion}, diagnostic={diagnostic}, formatting={formatting}",
+                language.id()
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires rust-analyzer with rust-src and rustfmt"]
     fn rust_analyzer_serves_definition_completion_and_diagnostics() -> Result<()> {
@@ -738,8 +1034,8 @@ mod tests {
         let mut document = Document::new(text);
         let caret = text.rfind("greeting").unwrap() + 4;
         document.select(Selection::caret(caret));
-        let (client, events) = Client::start(root);
-        client.open(uri.clone(), document.snapshot());
+        let (client, events) = Client::start(root, Server::RustAnalyzer);
+        client.open(uri.clone(), Language::Rust, document.snapshot());
 
         let mut encoding = None;
         let mut definition = false;
@@ -751,7 +1047,7 @@ mod tests {
         while Instant::now() < deadline {
             while let Ok(event) = events.try_recv() {
                 match event {
-                    Event::Ready(value) => encoding = Some(value),
+                    Event::Ready(value) => encoding = Some(value.encoding),
                     Event::Failed(error) => bail!("{error}"),
                     Event::Definition {
                         target: Some(target),

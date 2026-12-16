@@ -7,11 +7,14 @@ use std::{
 };
 
 use editor_core::{Document, Selection};
-use editor_language::{RustSyntax, lsp};
+use editor_language::{Language, Syntax, lsp};
 use editor_workspace::{FileIndex, OpenFile, SaveJob, SaveOutcome, dunce_path, normalize, search};
 use gpui::{Context, PathPromptOptions, PromptLevel, Window};
 
-use crate::{ArtStorm, Buffer, Picker, PickerMode, PickerResult, Suggestions, pane::PaneId};
+use crate::{
+    ArtStorm, Buffer, LanguageSession, Picker, PickerMode, PickerResult, ServerKey, Suggestions,
+    pane::PaneId,
+};
 
 impl Picker {
     fn filter_symbols(&mut self) {
@@ -29,11 +32,28 @@ impl Picker {
 }
 
 pub(crate) enum FileTarget {
-    Definition(lsp::Location),
+    Definition(lsp::Location, lsp::Encoding),
     Match {
         hit: search::TextMatch,
         query: String,
     },
+}
+
+impl Buffer {
+    fn use_workspace_root(&mut self, root: Option<&Path>) {
+        self.server_key = self
+            .language
+            .zip(self.uri.as_ref())
+            .and_then(|(language, _)| {
+                let root = root
+                    .filter(|root| self.file.path.starts_with(root))
+                    .or(self.language_root.as_deref())?;
+                Some(ServerKey {
+                    server: language.server(),
+                    root: root.to_owned(),
+                })
+            });
+    }
 }
 
 #[derive(Default)]
@@ -169,15 +189,15 @@ impl ArtStorm {
             if self.git.is_some() {
                 self.git = Some(crate::git::GitPanel::default());
             }
-            self.lsp_root = None;
-            self.encoding = None;
-            self.language = None;
-            self.language_status.clear();
-            self.lsp_generation += 1;
+            self.languages.clear();
             for tab in &mut self.buffers {
                 tab.diagnostics.clear();
+                tab.use_workspace_root(self.root.as_deref());
             }
-            self.ensure_language(window, cx);
+            let tabs: Vec<_> = self.buffers.iter().map(|tab| tab.id).collect();
+            for id in tabs {
+                self.open_language_document(id, window, cx);
+            }
             self.refresh_git(window, cx);
         }
         self.refresh_index(window, cx);
@@ -279,16 +299,9 @@ impl ArtStorm {
         }
         let task = cx.background_executor().spawn(async move {
             let file = OpenFile::load(&path)?;
-            let rust_root = if file.path.extension().is_some_and(|ext| ext == "rs") {
-                file.path
-                    .ancestors()
-                    .skip(1)
-                    .find(|dir| dir.join("Cargo.toml").is_file())
-                    .map(Path::to_owned)
-            } else {
-                None
-            };
-            Ok::<_, anyhow::Error>((file, rust_root))
+            let language = Language::from_path(&file.path);
+            let root = language.and_then(|language| language.project_root(&file.path));
+            Ok::<_, anyhow::Error>((file, language, root))
         });
         self.report("Открытие файла…", cx);
         cx.spawn_in(window, async move |view, cx| {
@@ -300,7 +313,7 @@ impl ArtStorm {
                 {
                     return;
                 }
-                let (file, rust_root) = match result {
+                let (file, language, root) = match result {
                     Ok(result) => result,
                     Err(error) => {
                         view.report(format!("{error:#}"), cx);
@@ -309,29 +322,14 @@ impl ArtStorm {
                 };
                 let (id, added) = match view.buffers.iter().find(|tab| tab.file.path == file.path) {
                     Some(tab) => (tab.id, false),
-                    None => (view.add_buffer(file, pane), true),
+                    None => (view.add_buffer(file, language, root, pane), true),
                 };
                 view.show_tab(pane, id, window, cx);
                 if let Some(target) = target {
                     view.select_target(pane, id, target, cx);
                 }
-                let existing_language = view.language.is_some();
-                let tab = view.buffer(id).unwrap();
-                if view.root.is_none() && view.lsp_root.is_none() {
-                    view.lsp_root = rust_root.or_else(|| {
-                        tab.uri.as_ref()?;
-                        tab.file.path.parent().map(Path::to_owned)
-                    });
-                }
-                view.ensure_language(window, cx);
-                let tab = view.buffer(id).unwrap();
-                if existing_language
-                    && let (Some(client), Some(uri)) = (&view.language, &tab.uri)
-                    && added
-                {
-                    client.open(uri.clone(), tab.file.document.snapshot());
-                }
                 if added {
+                    view.open_language_document(id, window, cx);
                     view.schedule_analysis(id, window, cx);
                 }
                 view.report("", cx);
@@ -341,11 +339,12 @@ impl ArtStorm {
     }
 
     fn select_target(&mut self, pane: PaneId, id: u64, target: FileTarget, cx: &mut Context<Self>) {
-        let encoding = self.encoding.unwrap_or_default();
         let tab = self.buffer_mut(id).unwrap();
         let doc = &tab.file.document;
         let selection = match target {
-            FileTarget::Definition(target) => Selection::caret(encoding.byte(doc, target.position)),
+            FileTarget::Definition(target, encoding) => {
+                Selection::caret(encoding.byte(doc, target.position))
+            }
             FileTarget::Match { hit, query } => {
                 let line = hit.line.min(doc.line_count() - 1);
                 let start = doc.line_start(line);
@@ -374,17 +373,22 @@ impl ArtStorm {
         }
     }
 
-    fn add_buffer(&mut self, file: OpenFile, pane: PaneId) -> u64 {
-        let uri = if file.path.extension().is_some_and(|ext| ext == "rs") {
-            lsp::file_uri(&file.path)
-        } else {
-            None
-        };
+    fn add_buffer(
+        &mut self,
+        file: OpenFile,
+        language: Option<Language>,
+        language_root: Option<PathBuf>,
+        pane: PaneId,
+    ) -> u64 {
+        let uri = language.and_then(|_| lsp::file_uri(&file.path));
         self.next_tab_id += 1;
-        self.buffers.push(Buffer {
+        let mut buffer = Buffer {
             id: self.next_tab_id,
             file,
             uri,
+            language,
+            language_root,
+            server_key: None,
             selection_pane: pane,
             saving: false,
             syntax: Arc::new(Mutex::new(None)),
@@ -393,7 +397,9 @@ impl ArtStorm {
             blocks: Vec::new(),
             highlight_version: None,
             diagnostics: Vec::new(),
-        });
+        };
+        buffer.use_workspace_root(self.root.as_deref());
+        self.buffers.push(buffer);
         self.next_tab_id
     }
 
@@ -465,8 +471,17 @@ impl ArtStorm {
             self.buffer_mut(id).unwrap().keep_selection(other);
         } else if let Some(index) = self.buffers.iter().position(|tab| tab.id == id) {
             let tab = self.buffers.remove(index);
-            if let (Some(client), Some(uri)) = (&self.language, tab.uri) {
-                client.close(uri);
+            if let Some(key) = tab.server_key {
+                if let (Some(session), Some(uri)) = (self.languages.get(&key), tab.uri) {
+                    session.client.close(uri);
+                }
+                if !self
+                    .buffers
+                    .iter()
+                    .any(|tab| tab.server_key.as_ref() == Some(&key))
+                {
+                    self.languages.remove(&key);
+                }
             }
         }
         if active {
@@ -544,8 +559,13 @@ impl ArtStorm {
                     Ok(SaveOutcome::Saved(saved)) => {
                         tab.saving = false;
                         tab.file.mark_saved(saved);
-                        if let (Some(client), Some(uri)) = (&view.language, &tab.uri) {
-                            client.save(uri.clone());
+                        if let Some(uri) = &tab.uri
+                            && let Some(session) = tab
+                                .server_key
+                                .as_ref()
+                                .and_then(|key| view.languages.get(key))
+                        {
+                            session.client.save(uri.clone());
                         }
                         let message = if tab.file.dirty() {
                             "Снимок сохранён · есть новые правки"
@@ -619,8 +639,11 @@ impl ArtStorm {
             self.choose_path(true, window, cx);
             return;
         }
-        if mode == PickerMode::Symbols && !self.tab().is_some_and(|tab| tab.uri.is_some()) {
-            self.report("Откройте файл Rust для перехода к символу", cx);
+        if mode == PickerMode::Symbols && !self.tab().is_some_and(|tab| tab.language.is_some()) {
+            self.report(
+                "Откройте файл поддерживаемого языка для перехода к символу",
+                cx,
+            );
             return;
         }
         self.finish_input_composition(window, cx);
@@ -661,9 +684,8 @@ impl ArtStorm {
     }
 
     fn load_symbols(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let tab = self
-            .tab()
-            .expect("symbol picker requires an active Rust tab");
+        let Some(tab) = self.tab() else { return };
+        let Some(language) = tab.language else { return };
         let snapshot = tab.file.document.snapshot();
         let syntax = Arc::clone(&tab.syntax);
         let picker = self.picker.as_mut().expect("symbol picker is open");
@@ -671,7 +693,7 @@ impl ArtStorm {
         let parse = cx.background_executor().spawn(async move {
             let mut syntax = syntax.lock().ok()?;
             if syntax.is_none() {
-                *syntax = RustSyntax::new().ok();
+                *syntax = Syntax::new(language).ok();
             }
             Some(syntax.as_mut()?.symbols(snapshot.text()))
         });
@@ -810,30 +832,66 @@ impl ArtStorm {
         self.open_file(path, target, window, cx);
     }
 
-    fn ensure_language(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.language.is_some() || !self.buffers.iter().any(|tab| tab.uri.is_some()) {
-            return;
-        }
-        let Some(root) = self.root.clone().or_else(|| self.lsp_root.clone()) else {
+    pub(crate) fn language_session(&self, tab: &Buffer) -> Option<&LanguageSession> {
+        self.languages.get(tab.server_key.as_ref()?)
+    }
+
+    pub(crate) fn language_encoding(&self, tab: &Buffer) -> lsp::Encoding {
+        self.language_session(tab)
+            .and_then(|session| session.capabilities)
+            .map_or_else(lsp::Encoding::default, |capabilities| capabilities.encoding)
+    }
+
+    pub(crate) fn can_format(&self, tab: &Buffer) -> bool {
+        self.language_session(tab)
+            .and_then(|session| session.capabilities)
+            .map_or_else(
+                || {
+                    tab.server_key
+                        .as_ref()
+                        .is_some_and(|key| key.server != lsp::Server::Pyright)
+                },
+                |capabilities| capabilities.formatting,
+            )
+    }
+
+    fn open_language_document(&mut self, id: u64, window: &Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.buffer(id) else { return };
+        let (Some(key), Some(uri), Some(language)) = (&tab.server_key, &tab.uri, tab.language)
+        else {
             return;
         };
+        let snapshot = tab.file.document.snapshot();
+        if let Some(session) = self.languages.get(key) {
+            session.client.open(uri.clone(), language, snapshot);
+            return;
+        }
+        let key = key.clone();
+        let uri = uri.clone();
         self.lsp_generation += 1;
         let generation = self.lsp_generation;
-        let (client, events) = lsp::Client::start(root);
-        for tab in &self.buffers {
-            if let Some(uri) = &tab.uri {
-                client.open(uri.clone(), tab.file.document.snapshot());
-            }
-        }
-        self.language = Some(client);
-        self.language_status = "Запуск rust-analyzer…".to_owned();
+        let (client, events) = lsp::Client::start(key.root.clone(), key.server);
+        client.open(uri, language, snapshot);
+        self.languages.insert(
+            key.clone(),
+            LanguageSession {
+                client,
+                generation,
+                capabilities: None,
+                status: format!("Запуск {}…", key.server.name()),
+            },
+        );
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(event) = events.recv().await {
                 let keep = view.update_in(cx, |view, window, cx| {
-                    if view.lsp_generation != generation {
+                    if !view
+                        .languages
+                        .get(&key)
+                        .is_some_and(|session| session.generation == generation)
+                    {
                         return false;
                     }
-                    view.receive_language(event, window, cx);
+                    view.receive_language(&key, event, window, cx);
                     true
                 });
                 if !matches!(keep, Ok(true)) {
@@ -845,13 +903,10 @@ impl ArtStorm {
     }
 
     pub fn schedule_analysis(&mut self, id: u64, window: &Window, cx: &mut Context<Self>) {
-        let Some(tab) = self
-            .buffers
-            .iter_mut()
-            .find(|tab| tab.id == id && tab.uri.is_some())
-        else {
+        let Some(tab) = self.buffers.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
+        let Some(language) = tab.language else { return };
         let syntax = tab.syntax.clone();
         let snapshot = tab.file.document.snapshot();
         let version = snapshot.version;
@@ -861,9 +916,9 @@ impl ArtStorm {
             let send = view.update_in(cx, |view, _, _| {
                 if let Some(tab) = view.buffers.iter().find(|tab| tab.id == id)
                     && tab.file.document.version() == version
-                    && let (Some(client), Some(uri)) = (&view.language, &tab.uri)
+                    && let (Some(session), Some(uri)) = (view.language_session(tab), &tab.uri)
                 {
-                    client.change(uri.clone(), snapshot.clone());
+                    session.client.change(uri.clone(), snapshot.clone());
                 }
             });
             if send.is_err() {
@@ -873,7 +928,7 @@ impl ArtStorm {
                 .spawn(async move {
                     let mut syntax = syntax.lock().ok()?;
                     if syntax.is_none() {
-                        *syntax = RustSyntax::new().ok();
+                        *syntax = Syntax::new(language).ok();
                     }
                     let syntax = syntax.as_mut()?;
                     let highlights = syntax.update(snapshot.text());
@@ -920,25 +975,34 @@ impl ArtStorm {
             self.report("Автодополнение доступно с одним курсором", cx);
             return;
         }
-        let Some(uri) = &tab.uri else {
-            if kind == lsp::Request::Formatting {
-                self.report("Форматирование доступно для файлов Rust", cx);
-            }
+        let (Some(uri), Some(session), Some(key)) =
+            (&tab.uri, self.language_session(tab), &tab.server_key)
+        else {
+            self.report("Для этого файла нет языкового сервера", cx);
             return;
         };
-        let (Some(client), Some(encoding)) = (&self.language, self.encoding) else {
-            self.report(self.language_status.clone(), cx);
+        let Some(capabilities) = session.capabilities else {
+            self.report(session.status.clone(), cx);
             return;
         };
-        client.change(uri.clone(), tab.file.document.snapshot());
-        client.request(
+        if kind == lsp::Request::Formatting && !capabilities.formatting {
+            self.report(
+                format!("{} не поддерживает форматирование", key.server.name()),
+                cx,
+            );
+            return;
+        }
+        session
+            .client
+            .change(uri.clone(), tab.file.document.snapshot());
+        session.client.request(
             uri.clone(),
             &tab.file.document,
-            encoding,
+            capabilities.encoding,
             kind,
             self.active_pane,
         );
-        self.report("Запрос к rust-analyzer…", cx);
+        self.report(format!("Запрос к {}…", key.server.name()), cx);
     }
 
     fn query_is_current(&self, uri: &str, version: u64, caret: usize, pane: PaneId) -> bool {
@@ -951,15 +1015,32 @@ impl ArtStorm {
             })
     }
 
-    fn receive_language(&mut self, event: lsp::Event, window: &Window, cx: &mut Context<Self>) {
+    fn receive_language(
+        &mut self,
+        key: &ServerKey,
+        event: lsp::Event,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = self.languages.get_mut(key).unwrap();
+        let encoding = session
+            .capabilities
+            .map_or_else(lsp::Encoding::default, |capabilities| capabilities.encoding);
         match event {
-            lsp::Event::Ready(encoding) => {
-                self.encoding = Some(encoding);
-                self.language_status = "rust-analyzer".to_owned();
+            lsp::Event::Ready(capabilities) => {
+                session.capabilities = Some(capabilities);
+                session.status = key.server.name().to_owned();
             }
             lsp::Event::Failed(error) => {
-                self.encoding = None;
-                self.language_status = error;
+                session.capabilities = None;
+                session.status = error;
+                for tab in self
+                    .buffers
+                    .iter_mut()
+                    .filter(|tab| tab.server_key.as_ref() == Some(key))
+                {
+                    tab.diagnostics.clear();
+                }
             }
             lsp::Event::Diagnostics {
                 uri,
@@ -967,7 +1048,9 @@ impl ArtStorm {
                 items,
             } => {
                 if let Some(tab) = self.buffers.iter_mut().find(|tab| {
-                    tab.uri.as_deref() == Some(&uri) && tab.file.document.version() == version
+                    tab.server_key.as_ref() == Some(key)
+                        && tab.uri.as_deref() == Some(&uri)
+                        && tab.file.document.version() == version
                 }) {
                     tab.diagnostics = items;
                 }
@@ -982,7 +1065,7 @@ impl ArtStorm {
                 if let Some(target) = target {
                     self.open_file(
                         target.path.clone(),
-                        Some(FileTarget::Definition(target)),
+                        Some(FileTarget::Definition(target, encoding)),
                         window,
                         cx,
                     );
@@ -1014,7 +1097,6 @@ impl ArtStorm {
                 version,
                 edits,
             } if self.formatting_is_current(&uri, version) => {
-                let encoding = self.encoding.unwrap_or_default();
                 let tab = self.tab_mut().unwrap();
                 match lsp::apply_formatting(&mut tab.file.document, encoding, edits) {
                     Ok(true) => {
@@ -1055,9 +1137,11 @@ impl ArtStorm {
     }
 
     pub fn accept_completion(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) {
-        let (Some(suggestions), Some(encoding)) = (self.suggestions.take(), self.encoding) else {
+        let Some(suggestions) = self.suggestions.take() else {
             return;
         };
+        let Some(tab) = self.tab() else { return };
+        let encoding = self.language_encoding(tab);
         let Some(completion) = suggestions.items.into_iter().nth(index) else {
             return;
         };

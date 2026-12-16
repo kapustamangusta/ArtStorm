@@ -10,13 +10,13 @@ mod project;
 mod ui;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
 
 use editor_core::Document;
-use editor_language::{Highlight, RustBlock, RustSymbol, RustSyntax, lsp};
+use editor_language::{BlockRange, Highlight, Language, Symbol, Syntax, lsp};
 use editor_workspace::{FileIndex, OpenFile, search::TextMatch};
 use gpui::{
     App, AppContext, Bounds, Context, FocusHandle, Image, ImageFormat, Task, WindowBounds,
@@ -34,21 +34,37 @@ struct Buffer {
     id: u64,
     file: OpenFile,
     uri: Option<String>,
+    language: Option<Language>,
+    language_root: Option<PathBuf>,
+    server_key: Option<ServerKey>,
     selection_pane: PaneId,
     saving: bool,
-    syntax: Arc<Mutex<Option<RustSyntax>>>,
+    syntax: Arc<Mutex<Option<Syntax>>>,
     analysis: Option<Task<()>>,
     highlights: Vec<Highlight>,
-    blocks: Vec<RustBlock>,
+    blocks: Vec<BlockRange>,
     highlight_version: Option<u64>,
     diagnostics: Vec<lsp::Diagnostic>,
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct ServerKey {
+    server: lsp::Server,
+    root: PathBuf,
+}
+
+struct LanguageSession {
+    client: lsp::Client,
+    generation: u64,
+    capabilities: Option<lsp::Capabilities>,
+    status: String,
 }
 
 struct Picker {
     query: Document,
     mode: PickerMode,
     results: Vec<PickerResult>,
-    symbols: Vec<RustSymbol>,
+    symbols: Vec<Symbol>,
     selected: usize,
     truncated: bool,
     search_token: Arc<()>,
@@ -66,7 +82,7 @@ enum PickerMode {
 enum PickerResult {
     Command(&'static PaletteCommand),
     File(PathBuf),
-    Symbol(RustSymbol),
+    Symbol(Symbol),
     Text(TextMatch),
 }
 
@@ -94,11 +110,8 @@ struct ArtStorm {
     find: Option<FindBar>,
     git: Option<git::GitPanel>,
     suggestions: Option<Suggestions>,
-    language: Option<lsp::Client>,
+    languages: HashMap<ServerKey, LanguageSession>,
     lsp_generation: u64,
-    lsp_root: Option<PathBuf>,
-    encoding: Option<lsp::Encoding>,
-    language_status: String,
     message: String,
     show_diagnostics: bool,
     closing: bool,
@@ -131,11 +144,8 @@ impl ArtStorm {
             find: None,
             git: None,
             suggestions: None,
-            language: None,
+            languages: HashMap::new(),
             lsp_generation: 0,
-            lsp_root: None,
-            encoding: None,
-            language_status: String::new(),
             message: String::new(),
             show_diagnostics: false,
             closing: false,

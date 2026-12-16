@@ -1,8 +1,10 @@
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 use anyhow::Result;
 use streaming_iterator::StreamingIterator as _;
 use tree_sitter::{InputEdit, Node, Parser, Point, Query, QueryCursor, Tree};
+
+use crate::{Language, changed_bytes};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HighlightKind {
@@ -23,7 +25,7 @@ pub struct Highlight {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RustBlock {
+pub struct BlockRange {
     pub open: usize,
     pub close: usize,
     pub start_line: usize,
@@ -31,11 +33,13 @@ pub struct RustBlock {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RustSymbolKind {
+pub enum SymbolKind {
     Function,
     Method,
     Module,
     Struct,
+    Class,
+    Interface,
     Enum,
     Variant,
     Union,
@@ -46,8 +50,8 @@ pub enum RustSymbolKind {
     Macro,
 }
 
-impl RustSymbolKind {
-    fn for_node(node: Node<'_>) -> Option<Self> {
+impl SymbolKind {
+    fn for_rust_node(node: Node<'_>) -> Option<Self> {
         Some(match node.kind() {
             "function_item" | "function_signature_item" => {
                 let parameters = node.child_by_field_name("parameters");
@@ -79,30 +83,101 @@ impl RustSymbolKind {
             _ => return None,
         })
     }
+
+    fn for_node(language: Language, node: Node<'_>) -> Option<Self> {
+        match language {
+            Language::Rust => Self::for_rust_node(node),
+            Language::Python => Some(match node.kind() {
+                "class_definition" => Self::Class,
+                "function_definition" => {
+                    let mut parent = node.parent()?;
+                    if parent.kind() == "decorated_definition" {
+                        parent = parent.parent()?;
+                    }
+                    if parent.kind() == "block"
+                        && parent
+                            .parent()
+                            .is_some_and(|node| node.kind() == "class_definition")
+                    {
+                        Self::Method
+                    } else {
+                        Self::Function
+                    }
+                }
+                _ => return None,
+            }),
+            _ => Some(match node.kind() {
+                "function_declaration"
+                | "generator_function_declaration"
+                | "function_signature" => Self::Function,
+                "method_definition" | "method_signature" => Self::Method,
+                "class_declaration" | "abstract_class_declaration" => Self::Class,
+                "interface_declaration" => Self::Interface,
+                "type_alias_declaration" => Self::Type,
+                "enum_declaration" => Self::Enum,
+                "internal_module" => Self::Module,
+                "variable_declarator" => match node.child_by_field_name("value")?.kind() {
+                    "arrow_function" | "function_expression" | "generator_function" => {
+                        Self::Function
+                    }
+                    "class" => Self::Class,
+                    _ => return None,
+                },
+                _ => return None,
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RustSymbol {
+pub struct Symbol {
     pub name: String,
-    pub kind: RustSymbolKind,
+    pub kind: SymbolKind,
     pub line: usize,
     pub byte: usize,
 }
 
-pub struct RustSyntax {
+pub struct Syntax {
+    language: Language,
     parser: Parser,
     query: Query,
     tree: Option<Tree>,
     text: String,
 }
 
-impl RustSyntax {
-    pub fn new() -> Result<Self> {
-        let language = tree_sitter_rust::LANGUAGE.into();
+impl Syntax {
+    pub fn new(language: Language) -> Result<Self> {
+        let javascript = tree_sitter_javascript::HIGHLIGHT_QUERY;
+        let jsx = tree_sitter_javascript::JSX_HIGHLIGHT_QUERY;
+        let typescript = tree_sitter_typescript::HIGHLIGHTS_QUERY;
+        let (grammar, highlights) = match language {
+            Language::Rust => (
+                tree_sitter_rust::LANGUAGE,
+                Cow::Borrowed(tree_sitter_rust::HIGHLIGHTS_QUERY),
+            ),
+            Language::Python => (
+                tree_sitter_python::LANGUAGE,
+                Cow::Borrowed(tree_sitter_python::HIGHLIGHTS_QUERY),
+            ),
+            Language::JavaScript | Language::Jsx => (
+                tree_sitter_javascript::LANGUAGE,
+                Cow::Owned(format!("{javascript}\n{jsx}")),
+            ),
+            Language::TypeScript => (
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+                Cow::Owned(format!("{javascript}\n{typescript}")),
+            ),
+            Language::Tsx => (
+                tree_sitter_typescript::LANGUAGE_TSX,
+                Cow::Owned(format!("{javascript}\n{typescript}\n{jsx}")),
+            ),
+        };
+        let grammar = grammar.into();
         let mut parser = Parser::new();
-        parser.set_language(&language)?;
-        let query = Query::new(&language, tree_sitter_rust::HIGHLIGHTS_QUERY)?;
+        parser.set_language(&grammar)?;
+        let query = Query::new(&grammar, &highlights)?;
         Ok(Self {
+            language,
             parser,
             query,
             tree: None,
@@ -127,7 +202,7 @@ impl RustSyntax {
                 "keyword" => HighlightKind::Keyword,
                 "string" | "escape" | "character" => HighlightKind::String,
                 "number" | "float" => HighlightKind::Number,
-                "type" | "constructor" => HighlightKind::Type,
+                "type" | "constructor" | "tag" => HighlightKind::Type,
                 "function" => HighlightKind::Function,
                 "constant" | "attribute" | "boolean" => HighlightKind::Constant,
                 "punctuation" | "operator" => HighlightKind::Punctuation,
@@ -147,19 +222,19 @@ impl RustSyntax {
         highlights
     }
 
-    pub fn symbols(&mut self, text: String) -> Vec<RustSymbol> {
+    pub fn symbols(&mut self, text: String) -> Vec<Symbol> {
         self.parse(text);
         let Some(tree) = &self.tree else {
             return Vec::new();
         };
         let mut symbols = Vec::new();
         visit_nodes(tree, |node| {
-            if let Some(kind) = RustSymbolKind::for_node(node)
+            if let Some(kind) = SymbolKind::for_node(self.language, node)
                 && let Some(name) = node
                     .child_by_field_name("name")
                     .filter(|name| !name.is_missing())
             {
-                symbols.push(RustSymbol {
+                symbols.push(Symbol {
                     name: self.text[name.byte_range()].to_owned(),
                     kind,
                     line: name.start_position().row,
@@ -170,7 +245,10 @@ impl RustSyntax {
         symbols
     }
 
-    pub fn blocks(&self) -> Vec<RustBlock> {
+    pub fn blocks(&self) -> Vec<BlockRange> {
+        if !self.language.folds_braces() {
+            return Vec::new();
+        }
         let Some(tree) = &self.tree else {
             return Vec::new();
         };
@@ -188,7 +266,7 @@ impl RustSyntax {
                 && !close.is_missing()
                 && close.start_position().row > open.start_position().row + 1
             {
-                blocks.push(RustBlock {
+                blocks.push(BlockRange {
                     open: open.start_byte(),
                     close: close.start_byte(),
                     start_line: open.start_position().row,
@@ -226,32 +304,14 @@ fn visit_nodes(tree: &Tree, mut visit: impl FnMut(Node<'_>)) {
 }
 
 fn changed_range(old: &str, new: &str) -> InputEdit {
-    let mut start = old
-        .bytes()
-        .zip(new.bytes())
-        .take_while(|(a, b)| a == b)
-        .count();
-    while !old.is_char_boundary(start) || !new.is_char_boundary(start) {
-        start -= 1;
-    }
-    let mut tail = old.as_bytes()[start..]
-        .iter()
-        .rev()
-        .zip(new.as_bytes()[start..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    while !old.is_char_boundary(old.len() - tail) || !new.is_char_boundary(new.len() - tail) {
-        tail -= 1;
-    }
-    let old_end = old.len() - tail;
-    let new_end = new.len() - tail;
+    let (old_bytes, new_bytes) = changed_bytes(old, new);
     InputEdit {
-        start_byte: start,
-        old_end_byte: old_end,
-        new_end_byte: new_end,
-        start_position: point_at(old, start),
-        old_end_position: point_at(old, old_end),
-        new_end_position: point_at(new, new_end),
+        start_byte: old_bytes.start,
+        old_end_byte: old_bytes.end,
+        new_end_byte: new_bytes.end,
+        start_position: point_at(old, old_bytes.start),
+        old_end_position: point_at(old, old_bytes.end),
+        new_end_position: point_at(new, new_bytes.end),
     }
 }
 
@@ -266,6 +326,62 @@ fn point_at(text: &str, byte: usize) -> Point {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
+
+    #[test]
+    fn new_languages_highlight_and_navigate_to_symbols() -> Result<()> {
+        for (language, text, name, kind) in [
+            (
+                Language::Python,
+                "class Пример:\n    def run(self):\n        return 'ёж'\n",
+                "run",
+                SymbolKind::Method,
+            ),
+            (
+                Language::JavaScript,
+                "export const greet = () => 'hello';\n",
+                "greet",
+                SymbolKind::Function,
+            ),
+            (
+                Language::Jsx,
+                "export function View() { return <main>Hello</main>; }\n",
+                "View",
+                SymbolKind::Function,
+            ),
+            (
+                Language::TypeScript,
+                "export interface Widget { size: number }\n",
+                "Widget",
+                SymbolKind::Interface,
+            ),
+            (
+                Language::Tsx,
+                "export function View(): unknown { return <main />; }\n",
+                "View",
+                SymbolKind::Function,
+            ),
+        ] {
+            let mut syntax =
+                Syntax::new(language).with_context(|| format!("{} grammar", language.id()))?;
+            let highlights = syntax.update(text.to_owned());
+            assert!(
+                highlights
+                    .iter()
+                    .any(|span| span.kind == HighlightKind::Keyword),
+                "{}",
+                language.id()
+            );
+            let symbols = syntax.symbols(text.to_owned());
+            let symbol = symbols
+                .iter()
+                .find(|symbol| symbol.name == name)
+                .expect(language.id());
+            assert_eq!(symbol.kind, kind);
+            assert_eq!(symbol.byte, text.find(name).unwrap());
+        }
+        Ok(())
+    }
 
     #[test]
     fn folds_use_paired_rust_braces_and_ignore_literals_and_comments() -> Result<()> {
@@ -285,7 +401,7 @@ mod tests {
             "fn incomplete() {\n",
             "    let x = 0;\n",
         );
-        let mut syntax = RustSyntax::new()?;
+        let mut syntax = Syntax::new(Language::Rust)?;
         syntax.update(text.to_owned());
         let blocks = syntax.blocks();
         assert_eq!(
@@ -304,11 +420,11 @@ mod tests {
 
     #[test]
     fn incremental_edit_matches_fresh_parse() -> Result<()> {
-        let mut syntax = RustSyntax::new()?;
+        let mut syntax = Syntax::new(Language::Rust)?;
         syntax.update("fn a() { let x = \"ёж\"; }".to_owned());
         let text = "fn a() {\n let x = \"ї🦀\";\n // конец\n}".to_owned();
         let incremental = syntax.update(text.clone());
-        let fresh = RustSyntax::new()?.update(text);
+        let fresh = Syntax::new(Language::Rust)?.update(text);
         assert!(!fresh.is_empty());
         let pairs = |spans: Vec<Highlight>| {
             spans
@@ -322,7 +438,7 @@ mod tests {
 
     #[test]
     fn symbols_use_the_latest_buffer_and_utf8_positions() -> Result<()> {
-        let mut syntax = RustSyntax::new()?;
+        let mut syntax = Syntax::new(Language::Rust)?;
         let original = "struct Widget;\nimpl Widget {\n    fn before(&self) {}\n}\n";
         syntax.update(original.to_owned());
         let edited = "// 🦀\nstruct Widget;\nimpl Widget {\n    fn now(self: Box<Self>) {}\n}\n\nfn новая() {}\n// fn ignored() {}\n";
@@ -333,9 +449,9 @@ mod tests {
                 .map(|symbol| (symbol.name.as_str(), symbol.kind, symbol.line))
                 .collect::<Vec<_>>(),
             [
-                ("Widget", RustSymbolKind::Struct, 1),
-                ("now", RustSymbolKind::Method, 3),
-                ("новая", RustSymbolKind::Function, 6),
+                ("Widget", SymbolKind::Struct, 1),
+                ("now", SymbolKind::Method, 3),
+                ("новая", SymbolKind::Function, 6),
             ]
         );
         for symbol in symbols {

@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use editor_core::{ByteAnchor, Document, SelectionSet};
-use editor_language::RustBlock;
+use editor_language::BlockRange;
 
 #[derive(Clone)]
 struct FoldedBlock {
@@ -10,12 +10,12 @@ struct FoldedBlock {
 }
 
 impl FoldedBlock {
-    fn resolve(&self, document: &Document) -> Option<RustBlock> {
+    fn resolve(&self, document: &Document) -> Option<BlockRange> {
         let open = document.resolve_byte(&self.open)?;
         let close = document.resolve_byte(&self.close)?;
         let start_line = document.line_at(open);
         let end_line = document.line_at(close);
-        (end_line > start_line + 1).then_some(RustBlock {
+        (end_line > start_line + 1).then_some(BlockRange {
             open,
             close,
             start_line,
@@ -30,7 +30,7 @@ pub(crate) struct Folds {
 }
 
 impl Folds {
-    pub fn collapsed(&self, document: &Document) -> Vec<RustBlock> {
+    pub fn collapsed(&self, document: &Document) -> Vec<BlockRange> {
         let mut blocks: Vec<_> = self
             .blocks
             .iter()
@@ -40,7 +40,7 @@ impl Folds {
         blocks
     }
 
-    pub fn toggle(&mut self, document: &mut Document, block: RustBlock) -> bool {
+    pub fn toggle(&mut self, document: &mut Document, block: BlockRange) -> bool {
         if let Some(index) = self
             .blocks
             .iter()
@@ -56,7 +56,7 @@ impl Folds {
         true
     }
 
-    pub fn reconcile(&mut self, document: &Document, blocks: &[RustBlock]) {
+    pub fn reconcile(&mut self, document: &Document, blocks: &[BlockRange]) {
         if document.marked_range().is_none() {
             self.blocks.retain(|fold| {
                 fold.resolve(document).is_some_and(|block| {
@@ -107,7 +107,7 @@ struct HiddenRows {
 }
 
 impl VisibleRows {
-    pub fn new(collapsed: &[RustBlock]) -> Self {
+    pub fn new(collapsed: &[BlockRange]) -> Self {
         let mut hidden: Vec<HiddenRows> = Vec::new();
         let mut removed = 0;
         for block in collapsed {
@@ -156,19 +156,19 @@ mod tests {
     #[test]
     fn folded_rows_keep_original_line_numbers_and_skip_nested_bodies() {
         let mut document = Document::new("{\n{\na\n}\n}\n{\nb\n}\n");
-        let outer = RustBlock {
+        let outer = BlockRange {
             open: 0,
             close: 8,
             start_line: 0,
             end_line: 4,
         };
-        let inner = RustBlock {
+        let inner = BlockRange {
             open: 2,
             close: 6,
             start_line: 1,
             end_line: 3,
         };
-        let next = RustBlock {
+        let next = BlockRange {
             open: 10,
             close: 14,
             start_line: 5,
@@ -201,7 +201,7 @@ mod tests {
     #[test]
     fn folds_follow_edits_and_undo_across_independent_panes() {
         let mut document = Document::new("{\na\n}\n");
-        let original = RustBlock {
+        let original = BlockRange {
             open: 0,
             close: 4,
             start_line: 0,
@@ -214,7 +214,7 @@ mod tests {
 
         let prefix = "// 🦀\n";
         document.replace(0..0, prefix);
-        let shifted = RustBlock {
+        let shifted = BlockRange {
             open: prefix.len(),
             close: prefix.len() + 4,
             start_line: 1,
