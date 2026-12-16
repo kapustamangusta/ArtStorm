@@ -572,6 +572,11 @@ impl ArtStorm {
         let Some(picker) = &self.picker else {
             return div();
         };
+        let title = match picker.mode {
+            PickerMode::Commands => "Палитра команд",
+            PickerMode::Files => "Найти файл по имени",
+            PickerMode::Text => "Поиск по тексту в проекте",
+        };
         let start = picker.selected.saturating_sub(4);
         let results =
             picker
@@ -582,6 +587,7 @@ impl ArtStorm {
                 .take(9)
                 .map(|(index, result)| {
                     let (name, detail) = match result {
+                        PickerResult::Command(entry) => (entry.name.to_owned(), entry.shortcut()),
                         PickerResult::File(path) => (
                             basename(path),
                             path.parent()
@@ -605,15 +611,26 @@ impl ArtStorm {
                         .when(picker.mode == PickerMode::Text, |row| {
                             row.flex_col().justify_center().h(px(43.))
                         })
-                        .when(picker.mode == PickerMode::Files, |row| {
+                        .when(picker.mode != PickerMode::Text, |row| {
                             row.items_center().gap_3().h(px(31.))
                         })
-                        .child(div().text_color(theme.text).truncate().child(name))
+                        .child(
+                            div()
+                                .text_color(theme.text)
+                                .truncate()
+                                .when(picker.mode == PickerMode::Commands, |name| {
+                                    name.flex_1().min_w_0()
+                                })
+                                .child(name),
+                        )
                         .child(
                             div()
                                 .text_color(theme.muted)
                                 .text_size(px(12.))
                                 .truncate()
+                                .when(picker.mode == PickerMode::Commands, |shortcut| {
+                                    shortcut.flex_none()
+                                })
                                 .child(detail),
                         )
                         .on_click(cx.listener(move |view, _, window, cx| {
@@ -664,11 +681,7 @@ impl ArtStorm {
                             .px_3()
                             .h(px(31.))
                             .text_color(theme.muted)
-                            .child(if picker.mode == PickerMode::Text {
-                                "Поиск по тексту в проекте"
-                            } else {
-                                "Найти файл по имени"
-                            })
+                            .child(title)
                             .child(
                                 button("close-quick-picker", "Закрыть", "Esc", theme).on_click(
                                     cx.listener(|view, _, window, cx| {
@@ -694,7 +707,9 @@ impl ArtStorm {
                             .py_2()
                             .children(results)
                             .when(picker.results.is_empty(), |element| {
-                                let message = if self.index.is_none() {
+                                let message = if picker.mode == PickerMode::Commands {
+                                    "Нет команд с таким названием"
+                                } else if self.index.is_none() {
                                     "Индексация…"
                                 } else if picker.mode == PickerMode::Text && picker.query.is_empty()
                                 {

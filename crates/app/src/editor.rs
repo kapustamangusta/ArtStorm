@@ -5,13 +5,13 @@ use editor_language::{Highlight, lsp};
 use editor_workspace::normalize;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Div, ElementInputHandler,
-    EntityInputHandler, Font, Hsla, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollWheelEvent, ShapedLine, TextAlign, TextRun, UTF16Selection,
-    Window, canvas, div, fill, font, point, prelude::*, px, size,
+    EntityInputHandler, Font, Hsla, KeyBinding, Keystroke, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent, ShapedLine, TextAlign, TextRun,
+    UTF16Selection, Window, canvas, div, fill, font, point, prelude::*, px, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::{ArtStorm, find::FindField, ui::Palette};
+use crate::{ArtStorm, PickerMode, PickerResult, find::FindField, ui::Palette};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InputSurface {
@@ -137,6 +137,7 @@ enum Command {
     CloseTab,
     NextTab,
     PreviousTab,
+    CommandPalette,
     Picker,
     FindText,
     FindInFile,
@@ -153,14 +154,90 @@ enum Command {
     ResetZoom,
 }
 
+#[derive(Clone, Copy)]
+enum CommandScope {
+    Global,
+    File,
+    Rust,
+    Project,
+}
+
+#[derive(Default)]
+struct CommandContext {
+    file: bool,
+    rust: bool,
+    project: bool,
+}
+
+pub(crate) struct PaletteCommand {
+    pub name: &'static str,
+    key: &'static str,
+    command: Command,
+    scope: CommandScope,
+}
+
+impl PaletteCommand {
+    fn is_available(&self, context: &CommandContext) -> bool {
+        match self.scope {
+            CommandScope::Global => true,
+            CommandScope::File => context.file,
+            CommandScope::Rust => context.rust,
+            CommandScope::Project => context.project,
+        }
+    }
+
+    pub fn shortcut(&self) -> String {
+        let stroke = Keystroke::parse(self.key).expect("registered shortcut");
+        let mut label = String::new();
+        if stroke.modifiers.control {
+            label.push_str("Ctrl+");
+        }
+        if stroke.modifiers.shift {
+            label.push_str("Shift+");
+        }
+        let mut key = stroke.key.chars();
+        if let Some(initial) = key.next() {
+            label.push(initial.to_ascii_uppercase());
+            label.push_str(key.as_str());
+        }
+        label
+    }
+}
+
+fn palette_commands(
+    context: &CommandContext,
+    query: &str,
+) -> impl Iterator<Item = &'static PaletteCommand> {
+    let query = query.to_lowercase();
+    PALETTE_COMMANDS.iter().filter(move |entry| {
+        entry.is_available(context) && {
+            let name = entry.name.to_lowercase();
+            query.split_whitespace().all(|word| name.contains(word))
+        }
+    })
+}
+
 macro_rules! commands {
-    ($( $action:ident => [$($key:literal),+] $(in $context:literal)? => $command:expr ),+ $(,)?) => {
+    ($( $action:ident => [$key:literal $(, $alternate:literal)*] $(in $context:literal)?
+        => $command:expr $(; $name:literal, $scope:ident)? ),+ $(,)?) => {
         gpui::actions!(artstorm, [$($action),+]);
+
+        const PALETTE_COMMANDS: &[PaletteCommand] = &[
+            $($(PaletteCommand {
+                name: $name,
+                key: $key,
+                command: $command,
+                scope: CommandScope::$scope,
+            },)?)+
+        ];
 
         pub(crate) fn bind_keys(cx: &mut App) {
             $({
                 let context = commands!(@context $($context)?);
-                cx.bind_keys([$(KeyBinding::new($key, $action, Some(context))),+]);
+                cx.bind_keys([
+                    KeyBinding::new($key, $action, Some(context)),
+                    $(KeyBinding::new($alternate, $action, Some(context)),)*
+                ]);
             })+
         }
 
@@ -176,6 +253,33 @@ macro_rules! commands {
 }
 
 commands! {
+    CommandPalette => ["ctrl-shift-p"] => Command::CommandPalette,
+    OpenFile => ["ctrl-o"] => Command::OpenFile; "Открыть файл", Global,
+    OpenFolder => ["ctrl-shift-o"] => Command::OpenFolder; "Открыть папку", Global,
+    Picker => ["ctrl-p"] => Command::Picker; "Найти файл по имени", Project,
+    FindText => ["ctrl-shift-f"] => Command::FindText; "Поиск по тексту в проекте", Project,
+    FindInFile => ["ctrl-f"] => Command::FindInFile; "Поиск в текущем файле", File,
+    ReplaceInFile => ["ctrl-h"] => Command::ReplaceInFile; "Поиск и замена в текущем файле", File,
+    Format => ["ctrl-shift-i"] => Command::Format; "Форматировать файл Rust", Rust,
+    Git => ["ctrl-shift-g"] => Command::Git; "Переключить панель Git", Project,
+    Refresh => ["f5"] => Command::Index; "Обновить дерево файлов и Git", Project,
+    Save => ["ctrl-s"] => Command::Save; "Сохранить файл", File,
+    CloseTab => ["ctrl-w"] => Command::CloseTab; "Закрыть вкладку", File,
+    NextTab => ["ctrl-tab"] => Command::NextTab; "Следующая вкладка", File,
+    PreviousTab => ["ctrl-shift-tab"] => Command::PreviousTab; "Предыдущая вкладка", File,
+    Diagnostics => ["ctrl-shift-m"] => Command::Diagnostics; "Диагностика текущего файла", File,
+    Definition => ["f12"] => Command::Definition; "Перейти к определению в Rust", Rust,
+    Completion => ["ctrl-space"] => Command::Complete; "Показать дополнения кода Rust", Rust,
+    Theme => ["ctrl-shift-t"] => Command::Theme; "Переключить светлую и тёмную тему", Global,
+    ZoomIn => ["ctrl-=", "ctrl-+"] => Command::Zoom(1.0); "Увеличить размер шрифта", Global,
+    ZoomOut => ["ctrl--"] => Command::Zoom(-1.0); "Уменьшить размер шрифта", Global,
+    ResetZoom => ["ctrl-0"] => Command::ResetZoom; "Сбросить размер шрифта", Global,
+    SelectAll => ["ctrl-a"] => Command::SelectAll; "Выделить всё", File,
+    Cut => ["ctrl-x"] => Command::Cut; "Вырезать", File,
+    Copy => ["ctrl-c"] => Command::Copy; "Копировать", File,
+    Paste => ["ctrl-v"] => Command::Paste; "Вставить", File,
+    Undo => ["ctrl-z"] => Command::Undo; "Отменить правку", File,
+    Redo => ["ctrl-y", "ctrl-shift-z"] => Command::Redo; "Повторить правку", File,
     Left => ["left"] => Command::Move(Motion::Left, false),
     Right => ["right"] => Command::Move(Motion::Right, false),
     Up => ["up"] => Command::Move(Motion::Lines(-1), false),
@@ -198,39 +302,54 @@ commands! {
     SelectPageDown => ["shift-pagedown"] => Command::Move(Motion::Page(1), true),
     Backspace => ["backspace"] => Command::Backspace,
     Delete => ["delete"] => Command::Delete,
-    SelectAll => ["ctrl-a"] => Command::SelectAll,
-    Cut => ["ctrl-x"] => Command::Cut,
-    Copy => ["ctrl-c"] => Command::Copy,
-    Paste => ["ctrl-v"] => Command::Paste,
-    Undo => ["ctrl-z"] => Command::Undo,
-    Redo => ["ctrl-y", "ctrl-shift-z"] => Command::Redo,
     Enter => ["enter"] => Command::Enter,
     TabKey => ["tab"] => Command::Tab,
     Escape => ["escape"] => Command::Escape,
-    Save => ["ctrl-s"] => Command::Save,
-    OpenFile => ["ctrl-o"] => Command::OpenFile,
-    OpenFolder => ["ctrl-shift-o"] => Command::OpenFolder,
-    CloseTab => ["ctrl-w"] => Command::CloseTab,
-    NextTab => ["ctrl-tab"] => Command::NextTab,
-    PreviousTab => ["ctrl-shift-tab"] => Command::PreviousTab,
-    Picker => ["ctrl-p"] => Command::Picker,
-    FindInFile => ["ctrl-f"] => Command::FindInFile,
-    ReplaceInFile => ["ctrl-h"] => Command::ReplaceInFile,
     PreviousMatch => ["shift-enter"] in "ArtStorm && FindInput" => Command::PreviousMatch,
-    FindText => ["ctrl-shift-f"] => Command::FindText,
-    Format => ["ctrl-shift-i"] => Command::Format,
-    Git => ["ctrl-shift-g"] => Command::Git,
-    Refresh => ["f5"] => Command::Index,
-    Definition => ["f12"] => Command::Definition,
-    Completion => ["ctrl-space"] => Command::Complete,
-    Diagnostics => ["ctrl-shift-m"] => Command::Diagnostics,
-    Theme => ["ctrl-shift-t"] => Command::Theme,
-    ZoomIn => ["ctrl-=", "ctrl-+"] => Command::Zoom(1.0),
-    ZoomOut => ["ctrl--"] => Command::Zoom(-1.0),
-    ResetZoom => ["ctrl-0"] => Command::ResetZoom,
 }
 
 impl ArtStorm {
+    fn command_context(&self) -> CommandContext {
+        let tab = self.tab();
+        CommandContext {
+            file: tab.is_some(),
+            rust: tab.is_some_and(|tab| tab.uri.is_some()),
+            project: self.root.is_some(),
+        }
+    }
+
+    pub fn search_commands(&mut self) {
+        let context = self.command_context();
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        let query = picker.query.snapshot().text();
+        picker.results = palette_commands(&context, &query)
+            .map(PickerResult::Command)
+            .collect();
+        picker.selected = 0;
+    }
+
+    pub fn run_palette_command(
+        &mut self,
+        entry: &PaletteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !entry.is_available(&self.command_context()) {
+            self.search_commands();
+            cx.notify();
+            return;
+        }
+        self.close_picker(window, cx);
+        if matches!(entry.scope, CommandScope::File | CommandScope::Rust)
+            && let Some(find) = &mut self.find
+        {
+            find.focused = None;
+        }
+        self.command(entry.command, window, cx);
+    }
+
     fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         let surface = self.input_surface();
         match command {
@@ -319,7 +438,9 @@ impl ArtStorm {
                         self.focus_find_field(next, window, cx);
                     }
                 } else if let Some(picker) = &self.picker {
-                    self.open_picker_result(picker.selected, window, cx);
+                    if picker.mode != PickerMode::Commands || matches!(command, Command::Enter) {
+                        self.open_picker_result(picker.selected, window, cx);
+                    }
                 } else if let Some(suggestions) = &self.suggestions {
                     self.accept_completion(suggestions.selected, window, cx);
                 } else {
@@ -359,8 +480,9 @@ impl ArtStorm {
                     self.select_tab((index + offset) % count, window, cx);
                 }
             }
-            Command::Picker => self.open_picker(crate::PickerMode::Files, window, cx),
-            Command::FindText => self.open_picker(crate::PickerMode::Text, window, cx),
+            Command::CommandPalette => self.open_picker(PickerMode::Commands, window, cx),
+            Command::Picker => self.open_picker(PickerMode::Files, window, cx),
+            Command::FindText => self.open_picker(PickerMode::Text, window, cx),
             Command::FindInFile => self.open_find(false, window, cx),
             Command::ReplaceInFile => self.open_find(true, window, cx),
             Command::PreviousMatch => self.navigate_find(true, cx),
@@ -937,6 +1059,64 @@ fn shift_choice(selected: usize, count: usize, direction: isize) -> usize {
     selected
         .saturating_add_signed(direction)
         .min(count.saturating_sub(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_filters_by_name_and_current_context() {
+        let empty = CommandContext::default();
+        assert!(palette_commands(&empty, "  ОТКРЫТЬ ФАЙЛ ").any(|entry| {
+            matches!(entry.command, Command::OpenFile) && entry.shortcut() == "Ctrl+O"
+        }));
+        assert_eq!(palette_commands(&empty, "поиск").count(), 0);
+        assert_eq!(palette_commands(&empty, "git").count(), 0);
+
+        let file = CommandContext {
+            file: true,
+            ..CommandContext::default()
+        };
+        assert_eq!(palette_commands(&file, "ПОИСК ФАЙЛЕ").count(), 2);
+        assert_eq!(palette_commands(&file, "формат").count(), 0);
+
+        let rust = CommandContext { rust: true, ..file };
+        assert!(palette_commands(&rust, "ФОРМАТ rust").any(|entry| {
+            matches!(entry.command, Command::Format) && entry.shortcut() == "Ctrl+Shift+I"
+        }));
+
+        let project = CommandContext {
+            project: true,
+            ..CommandContext::default()
+        };
+        assert!(palette_commands(&project, "git").any(|entry| {
+            matches!(entry.command, Command::Git) && entry.shortcut() == "Ctrl+Shift+G"
+        }));
+        assert!(palette_commands(&project, "поиск проекте").any(|entry| {
+            matches!(entry.command, Command::FindText) && entry.shortcut() == "Ctrl+Shift+F"
+        }));
+        assert_eq!(palette_commands(&project, "поиск файле").count(), 0);
+    }
+
+    #[test]
+    fn palette_formats_special_shortcut_keys() {
+        let context = CommandContext {
+            file: true,
+            rust: true,
+            project: true,
+        };
+        for (query, expected) in [
+            ("уменьшить", "Ctrl+-"),
+            ("увеличить", "Ctrl+="),
+            ("обновить", "F5"),
+            ("следующая вкладка", "Ctrl+Tab"),
+            ("дополнения", "Ctrl+Space"),
+        ] {
+            let entry = palette_commands(&context, query).next().unwrap();
+            assert_eq!(entry.shortcut(), expected);
+        }
+    }
 }
 
 fn code_font() -> &'static str {

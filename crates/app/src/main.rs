@@ -20,7 +20,7 @@ use gpui::{
     WindowOptions, px, size,
 };
 
-use editor::{EditorLayout, InputSurface, Viewport};
+use editor::{EditorLayout, InputSurface, PaletteCommand, Viewport};
 use find::FindBar;
 use project::{Folder, TreeRow};
 
@@ -51,11 +51,13 @@ struct Picker {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PickerMode {
+    Commands,
     Files,
     Text,
 }
 
 enum PickerResult {
+    Command(&'static PaletteCommand),
     File(PathBuf),
     Text(TextMatch),
 }

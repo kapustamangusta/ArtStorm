@@ -185,7 +185,13 @@ impl ArtStorm {
                 view.index = Some(Arc::new(index));
                 view.tree = tree;
                 view.rebuild_tree();
-                view.search_picker(window, cx);
+                if view
+                    .picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.mode != PickerMode::Commands)
+                {
+                    view.search_picker(window, cx);
+                }
                 cx.notify();
             });
         })
@@ -397,6 +403,13 @@ impl ArtStorm {
         } else {
             self.refresh_find(window, cx);
         }
+        if self
+            .picker
+            .as_ref()
+            .is_some_and(|picker| picker.mode == PickerMode::Commands)
+        {
+            self.search_commands();
+        }
         cx.notify();
     }
 
@@ -538,14 +551,18 @@ impl ArtStorm {
             self.close_picker(window, cx);
             return;
         }
-        if self.root.is_none() {
-            self.choose_path(true, window, cx);
-            return;
+        if mode != PickerMode::Commands {
+            if self.root.is_none() {
+                self.choose_path(true, window, cx);
+                return;
+            }
+            self.close_find(window, cx);
         }
-        self.close_find(window, cx);
-        if let Some(tab) = self.tab_mut() {
-            tab.file.document.commit_composition();
+        if let Some(document) = self.input_mut() {
+            document.commit_composition();
         }
+        self.dragging = false;
+        self.picker_layout = None;
         self.suggestions = None;
         self.picker = Some(Picker {
             query: Document::new(""),
@@ -573,6 +590,14 @@ impl ArtStorm {
     }
 
     pub fn search_picker(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self
+            .picker
+            .as_ref()
+            .is_some_and(|picker| picker.mode == PickerMode::Commands)
+        {
+            self.search_commands();
+            return;
+        }
         let (Some(picker), Some(index), Some(root)) = (&mut self.picker, &self.index, &self.root)
         else {
             return;
@@ -646,14 +671,23 @@ impl ArtStorm {
         }));
     }
 
-    pub fn open_picker_result(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) {
-        let (Some(root), Some(picker)) = (&self.root, self.picker.as_mut()) else {
+    pub fn open_picker_result(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(picker) = &mut self.picker else {
             return;
         };
         if index >= picker.results.len() {
             return;
         }
         let (path, target) = match picker.results.swap_remove(index) {
+            PickerResult::Command(entry) => {
+                self.run_palette_command(entry, window, cx);
+                return;
+            }
             PickerResult::File(path) => (path, None),
             PickerResult::Text(hit) => (
                 hit.path.clone(),
@@ -662,6 +696,9 @@ impl ArtStorm {
                     query: picker.query.snapshot().text(),
                 }),
             ),
+        };
+        let Some(root) = &self.root else {
+            return;
         };
         let path = root.join(path);
         self.picker = None;
