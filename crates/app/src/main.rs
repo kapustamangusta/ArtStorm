@@ -13,7 +13,7 @@ use std::{
 };
 
 use editor_core::Document;
-use editor_language::{Highlight, RustSyntax, lsp};
+use editor_language::{Highlight, RustSymbol, RustSyntax, lsp};
 use editor_workspace::{FileIndex, OpenFile, search::TextMatch};
 use gpui::{
     App, AppContext, Bounds, Context, FocusHandle, Image, ImageFormat, Task, WindowBounds,
@@ -43,6 +43,7 @@ struct Picker {
     query: Document,
     mode: PickerMode,
     results: Vec<PickerResult>,
+    symbols: Vec<RustSymbol>,
     selected: usize,
     truncated: bool,
     search_token: Arc<()>,
@@ -53,12 +54,14 @@ struct Picker {
 enum PickerMode {
     Commands,
     Files,
+    Symbols,
     Text,
 }
 
 enum PickerResult {
     Command(&'static PaletteCommand),
     File(PathBuf),
+    Symbol(RustSymbol),
     Text(TextMatch),
 }
 

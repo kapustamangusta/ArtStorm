@@ -13,6 +13,21 @@ use gpui::{Context, PathPromptOptions, PromptLevel, Window};
 
 use crate::{ArtStorm, Picker, PickerMode, PickerResult, Suggestions, Tab, editor::Viewport};
 
+impl Picker {
+    fn filter_symbols(&mut self) {
+        let query = self.query.snapshot().text();
+        let query = query.trim().to_lowercase();
+        self.results = self
+            .symbols
+            .iter()
+            .filter(|symbol| query.is_empty() || symbol.name.to_lowercase().contains(&query))
+            .cloned()
+            .map(PickerResult::Symbol)
+            .collect();
+        self.selected = 0;
+    }
+}
+
 pub(crate) enum FileTarget {
     Definition(lsp::Location),
     Match {
@@ -185,11 +200,9 @@ impl ArtStorm {
                 view.index = Some(Arc::new(index));
                 view.tree = tree;
                 view.rebuild_tree();
-                if view
-                    .picker
-                    .as_ref()
-                    .is_some_and(|picker| picker.mode != PickerMode::Commands)
-                {
+                if view.picker.as_ref().is_some_and(|picker| {
+                    matches!(picker.mode, PickerMode::Files | PickerMode::Text)
+                }) {
                     view.search_picker(window, cx);
                 }
                 cx.notify();
@@ -384,6 +397,14 @@ impl ArtStorm {
     }
 
     fn remove_tab(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) {
+        if self.active == Some(index)
+            && self
+                .picker
+                .as_ref()
+                .is_some_and(|picker| picker.mode == PickerMode::Symbols)
+        {
+            self.picker = None;
+        }
         let tab = self.tabs.remove(index);
         if let (Some(client), Some(uri)) = (&self.language, tab.uri) {
             client.close(uri);
@@ -551,11 +572,15 @@ impl ArtStorm {
             self.close_picker(window, cx);
             return;
         }
+        if matches!(mode, PickerMode::Files | PickerMode::Text) && self.root.is_none() {
+            self.choose_path(true, window, cx);
+            return;
+        }
+        if mode == PickerMode::Symbols && !self.tab().is_some_and(|tab| tab.uri.is_some()) {
+            self.report("Откройте файл Rust для перехода к символу", cx);
+            return;
+        }
         if mode != PickerMode::Commands {
-            if self.root.is_none() {
-                self.choose_path(true, window, cx);
-                return;
-            }
             self.close_find(window, cx);
         }
         if let Some(document) = self.input_mut() {
@@ -568,13 +593,18 @@ impl ArtStorm {
             query: Document::new(""),
             mode,
             results: Vec::new(),
+            symbols: Vec::new(),
             selected: 0,
             truncated: false,
             search_token: Arc::new(()),
             task: None,
         });
         self.focus.focus(window, cx);
-        self.search_picker(window, cx);
+        if mode == PickerMode::Symbols {
+            self.load_symbols(window, cx);
+        } else {
+            self.search_picker(window, cx);
+        }
         cx.notify();
     }
 
@@ -589,17 +619,46 @@ impl ArtStorm {
         true
     }
 
+    fn load_symbols(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let tab = self
+            .tab()
+            .expect("symbol picker requires an active Rust tab");
+        let snapshot = tab.file.document.snapshot();
+        let syntax = Arc::clone(&tab.syntax);
+        let picker = self.picker.as_mut().expect("symbol picker is open");
+        let token = Arc::downgrade(&picker.search_token);
+        let parse = cx.background_executor().spawn(async move {
+            let mut syntax = syntax.lock().ok()?;
+            if syntax.is_none() {
+                *syntax = RustSyntax::new().ok();
+            }
+            Some(syntax.as_mut()?.symbols(snapshot.text()))
+        });
+        picker.task = Some(cx.spawn_in(window, async move |view, cx| {
+            let symbols = parse.await.unwrap_or_default();
+            let _ = view.update_in(cx, |view, _, cx| {
+                if token.strong_count() > 0
+                    && let Some(picker) = &mut view.picker
+                {
+                    picker.symbols = symbols;
+                    picker.task = None;
+                    picker.filter_symbols();
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     pub fn search_picker(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self
-            .picker
-            .as_ref()
-            .is_some_and(|picker| picker.mode == PickerMode::Commands)
-        {
-            self.search_commands();
+        let Some(picker) = &mut self.picker else {
             return;
+        };
+        match picker.mode {
+            PickerMode::Commands => return self.search_commands(),
+            PickerMode::Symbols => return picker.filter_symbols(),
+            PickerMode::Files | PickerMode::Text => {}
         }
-        let (Some(picker), Some(index), Some(root)) = (&mut self.picker, &self.index, &self.root)
-        else {
+        let (Some(index), Some(root)) = (&self.index, &self.root) else {
             return;
         };
         let query = picker.query.snapshot().text();
@@ -686,6 +745,11 @@ impl ArtStorm {
         let (path, target) = match picker.results.swap_remove(index) {
             PickerResult::Command(entry) => {
                 self.run_palette_command(entry, window, cx);
+                return;
+            }
+            PickerResult::Symbol(symbol) => {
+                self.close_picker(window, cx);
+                self.jump_to(symbol.byte, window, cx);
                 return;
             }
             PickerResult::File(path) => (path, None),

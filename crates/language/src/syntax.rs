@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use anyhow::Result;
 use streaming_iterator::StreamingIterator as _;
-use tree_sitter::{InputEdit, Parser, Point, Query, QueryCursor, Tree};
+use tree_sitter::{InputEdit, Node, Parser, Point, Query, QueryCursor, Tree};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HighlightKind {
@@ -20,6 +20,65 @@ pub enum HighlightKind {
 pub struct Highlight {
     pub range: Range<usize>,
     pub kind: HighlightKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RustSymbolKind {
+    Function,
+    Method,
+    Module,
+    Struct,
+    Enum,
+    Variant,
+    Union,
+    Trait,
+    Type,
+    Constant,
+    Static,
+    Macro,
+}
+
+impl RustSymbolKind {
+    fn for_node(node: Node<'_>) -> Option<Self> {
+        Some(match node.kind() {
+            "function_item" | "function_signature_item" => {
+                let parameters = node.child_by_field_name("parameters");
+                if parameters.is_some_and(|parameters| {
+                    parameters
+                        .named_children(&mut parameters.walk())
+                        .any(|parameter| {
+                            parameter.kind() == "self_parameter"
+                                || parameter
+                                    .child_by_field_name("pattern")
+                                    .is_some_and(|pattern| pattern.kind() == "self")
+                        })
+                }) {
+                    Self::Method
+                } else {
+                    Self::Function
+                }
+            }
+            "mod_item" => Self::Module,
+            "struct_item" => Self::Struct,
+            "enum_item" => Self::Enum,
+            "enum_variant" => Self::Variant,
+            "union_item" => Self::Union,
+            "trait_item" => Self::Trait,
+            "type_item" | "associated_type" => Self::Type,
+            "const_item" => Self::Constant,
+            "static_item" => Self::Static,
+            "macro_definition" => Self::Macro,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RustSymbol {
+    pub name: String,
+    pub kind: RustSymbolKind,
+    pub line: usize,
+    pub byte: usize,
 }
 
 pub struct RustSyntax {
@@ -44,11 +103,7 @@ impl RustSyntax {
     }
 
     pub fn update(&mut self, text: String) -> Vec<Highlight> {
-        if let Some(tree) = &mut self.tree {
-            tree.edit(&changed_range(&self.text, &text));
-        }
-        self.tree = self.parser.parse(&text, self.tree.as_ref());
-        self.text = text;
+        self.parse(text);
         let Some(tree) = &self.tree else {
             return Vec::new();
         };
@@ -82,6 +137,48 @@ impl RustSyntax {
             )
         });
         highlights
+    }
+
+    pub fn symbols(&mut self, text: String) -> Vec<RustSymbol> {
+        self.parse(text);
+        let Some(tree) = &self.tree else {
+            return Vec::new();
+        };
+        let mut cursor = tree.walk();
+        let mut symbols = Vec::new();
+        loop {
+            let node = cursor.node();
+            if let Some(kind) = RustSymbolKind::for_node(node)
+                && let Some(name) = node
+                    .child_by_field_name("name")
+                    .filter(|name| !name.is_missing())
+            {
+                symbols.push(RustSymbol {
+                    name: self.text[name.byte_range()].to_owned(),
+                    kind,
+                    line: name.start_position().row,
+                    byte: name.start_byte(),
+                });
+            }
+            if !cursor.goto_first_child() {
+                while !cursor.goto_next_sibling() {
+                    if !cursor.goto_parent() {
+                        return symbols;
+                    }
+                }
+            }
+        }
+    }
+
+    fn parse(&mut self, text: String) {
+        if let Some(tree) = &mut self.tree {
+            if self.text == text {
+                return;
+            }
+            tree.edit(&changed_range(&self.text, &text));
+        }
+        self.tree = self.parser.parse(&text, self.tree.as_ref());
+        self.text = text;
     }
 }
 
@@ -142,6 +239,30 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(pairs(incremental), pairs(fresh));
+        Ok(())
+    }
+
+    #[test]
+    fn symbols_use_the_latest_buffer_and_utf8_positions() -> Result<()> {
+        let mut syntax = RustSyntax::new()?;
+        let original = "struct Widget;\nimpl Widget {\n    fn before(&self) {}\n}\n";
+        syntax.update(original.to_owned());
+        let edited = "// 🦀\nstruct Widget;\nimpl Widget {\n    fn now(self: Box<Self>) {}\n}\n\nfn новая() {}\n// fn ignored() {}\n";
+        let symbols = syntax.symbols(edited.to_owned());
+        assert_eq!(
+            symbols
+                .iter()
+                .map(|symbol| (symbol.name.as_str(), symbol.kind, symbol.line))
+                .collect::<Vec<_>>(),
+            [
+                ("Widget", RustSymbolKind::Struct, 1),
+                ("now", RustSymbolKind::Method, 3),
+                ("новая", RustSymbolKind::Function, 6),
+            ]
+        );
+        for symbol in symbols {
+            assert!(edited[symbol.byte..].starts_with(&symbol.name));
+        }
         Ok(())
     }
 }

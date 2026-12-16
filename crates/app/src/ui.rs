@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use editor_language::HighlightKind;
+use editor_language::{HighlightKind, RustSymbolKind};
 use gpui::{
     Context, Div, FontWeight, Hsla, ListHorizontalSizingBehavior, Render, Stateful, Window, div,
     img, prelude::*, px, rgb, uniform_list,
@@ -575,8 +575,10 @@ impl ArtStorm {
         let title = match picker.mode {
             PickerMode::Commands => "Палитра команд",
             PickerMode::Files => "Найти файл по имени",
+            PickerMode::Symbols => "Перейти к символу в текущем файле",
             PickerMode::Text => "Поиск по тексту в проекте",
         };
+        let fixed_detail = matches!(picker.mode, PickerMode::Commands | PickerMode::Symbols);
         let start = picker.selected.saturating_sub(4);
         let results =
             picker
@@ -595,6 +597,26 @@ impl ArtStorm {
                                 .to_string_lossy()
                                 .into_owned(),
                         ),
+                        PickerResult::Symbol(symbol) => {
+                            let kind = match symbol.kind {
+                                RustSymbolKind::Function => "Функция",
+                                RustSymbolKind::Method => "Метод",
+                                RustSymbolKind::Module => "Модуль",
+                                RustSymbolKind::Struct => "Структура",
+                                RustSymbolKind::Enum => "Перечисление",
+                                RustSymbolKind::Variant => "Вариант",
+                                RustSymbolKind::Union => "Объединение",
+                                RustSymbolKind::Trait => "Трейт",
+                                RustSymbolKind::Type => "Тип",
+                                RustSymbolKind::Constant => "Константа",
+                                RustSymbolKind::Static => "Статическая переменная",
+                                RustSymbolKind::Macro => "Макрос",
+                            };
+                            (
+                                symbol.name.clone(),
+                                format!("{kind} · строка {}", symbol.line + 1),
+                            )
+                        }
                         PickerResult::Text(hit) => (
                             format!("{}:{}", hit.path.display(), hit.line + 1),
                             hit.preview.clone(),
@@ -618,9 +640,7 @@ impl ArtStorm {
                             div()
                                 .text_color(theme.text)
                                 .truncate()
-                                .when(picker.mode == PickerMode::Commands, |name| {
-                                    name.flex_1().min_w_0()
-                                })
+                                .when(fixed_detail, |name| name.flex_1().min_w_0())
                                 .child(name),
                         )
                         .child(
@@ -628,9 +648,7 @@ impl ArtStorm {
                                 .text_color(theme.muted)
                                 .text_size(px(12.))
                                 .truncate()
-                                .when(picker.mode == PickerMode::Commands, |shortcut| {
-                                    shortcut.flex_none()
-                                })
+                                .when(fixed_detail, |detail| detail.flex_none())
                                 .child(detail),
                         )
                         .on_click(cx.listener(move |view, _, window, cx| {
@@ -709,6 +727,12 @@ impl ArtStorm {
                             .when(picker.results.is_empty(), |element| {
                                 let message = if picker.mode == PickerMode::Commands {
                                     "Нет команд с таким названием"
+                                } else if picker.mode == PickerMode::Symbols {
+                                    if picker.task.is_some() {
+                                        "Чтение символов…"
+                                    } else {
+                                        "Нет совпадений"
+                                    }
                                 } else if self.index.is_none() {
                                     "Индексация…"
                                 } else if picker.mode == PickerMode::Text && picker.query.is_empty()

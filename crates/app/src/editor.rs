@@ -139,6 +139,7 @@ enum Command {
     PreviousTab,
     CommandPalette,
     Picker,
+    FindSymbol,
     FindText,
     FindInFile,
     ReplaceInFile,
@@ -257,6 +258,7 @@ commands! {
     OpenFile => ["ctrl-o"] => Command::OpenFile; "Открыть файл", Global,
     OpenFolder => ["ctrl-shift-o"] => Command::OpenFolder; "Открыть папку", Global,
     Picker => ["ctrl-p"] => Command::Picker; "Найти файл по имени", Project,
+    FindSymbol => ["ctrl-r"] => Command::FindSymbol; "Перейти к символу в текущем файле", Rust,
     FindText => ["ctrl-shift-f"] => Command::FindText; "Поиск по тексту в проекте", Project,
     FindInFile => ["ctrl-f"] => Command::FindInFile; "Поиск в текущем файле", File,
     ReplaceInFile => ["ctrl-h"] => Command::ReplaceInFile; "Поиск и замена в текущем файле", File,
@@ -438,7 +440,9 @@ impl ArtStorm {
                         self.focus_find_field(next, window, cx);
                     }
                 } else if let Some(picker) = &self.picker {
-                    if picker.mode != PickerMode::Commands || matches!(command, Command::Enter) {
+                    if matches!(picker.mode, PickerMode::Files | PickerMode::Text)
+                        || matches!(command, Command::Enter)
+                    {
                         self.open_picker_result(picker.selected, window, cx);
                     }
                 } else if let Some(suggestions) = &self.suggestions {
@@ -482,6 +486,7 @@ impl ArtStorm {
             }
             Command::CommandPalette => self.open_picker(PickerMode::Commands, window, cx),
             Command::Picker => self.open_picker(PickerMode::Files, window, cx),
+            Command::FindSymbol => self.open_picker(PickerMode::Symbols, window, cx),
             Command::FindText => self.open_picker(PickerMode::Text, window, cx),
             Command::FindInFile => self.open_find(false, window, cx),
             Command::ReplaceInFile => self.open_find(true, window, cx),
@@ -1080,10 +1085,14 @@ mod tests {
         };
         assert_eq!(palette_commands(&file, "ПОИСК ФАЙЛЕ").count(), 2);
         assert_eq!(palette_commands(&file, "формат").count(), 0);
+        assert_eq!(palette_commands(&file, "символ").count(), 0);
 
         let rust = CommandContext { rust: true, ..file };
         assert!(palette_commands(&rust, "ФОРМАТ rust").any(|entry| {
             matches!(entry.command, Command::Format) && entry.shortcut() == "Ctrl+Shift+I"
+        }));
+        assert!(palette_commands(&rust, "символ").any(|entry| {
+            matches!(entry.command, Command::FindSymbol) && entry.shortcut() == "Ctrl+R"
         }));
 
         let project = CommandContext {
