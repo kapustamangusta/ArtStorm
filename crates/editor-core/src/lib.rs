@@ -59,6 +59,7 @@ struct Composition {
 pub struct Document {
     text: Rope,
     selection: Selection,
+    secondary_selection: Option<Selection>,
     version: u64,
     revision: u64,
     undo: Vec<Edit>,
@@ -71,6 +72,7 @@ impl Document {
         Self {
             text: Rope::from_str(text),
             selection: Selection::default(),
+            secondary_selection: None,
             version: 0,
             revision: 0,
             undo: Vec::new(),
@@ -123,10 +125,29 @@ impl Document {
     }
 
     pub fn select(&mut self, selection: Selection) {
-        self.selection = Selection {
+        self.selection = self.normalized_selection(selection);
+    }
+
+    pub fn secondary_selection(&self) -> Option<Selection> {
+        self.secondary_selection
+    }
+
+    pub fn set_secondary_selection(&mut self, selection: Option<Selection>) {
+        self.secondary_selection = selection.map(|selection| self.normalized_selection(selection));
+    }
+
+    pub fn swap_selections(&mut self) {
+        self.commit_composition();
+        if let Some(secondary) = &mut self.secondary_selection {
+            std::mem::swap(&mut self.selection, secondary);
+        }
+    }
+
+    fn normalized_selection(&self, selection: Selection) -> Selection {
+        Selection {
             anchor: self.floor_boundary(selection.anchor),
             head: self.floor_boundary(selection.head),
-        };
+        }
     }
 
     pub fn slice(&self, range: Range<usize>) -> String {
@@ -285,6 +306,19 @@ impl Document {
     }
 
     fn apply(&mut self, range: Range<usize>, inserted: &str) {
+        if let Some(selection) = &mut self.secondary_selection {
+            let translate = |byte: usize| {
+                if byte <= range.start {
+                    byte
+                } else if byte < range.end {
+                    range.start + inserted.len()
+                } else {
+                    byte - range.end + range.start + inserted.len()
+                }
+            };
+            selection.anchor = translate(selection.anchor);
+            selection.head = translate(selection.head);
+        }
         let chars = self.text.byte_to_char(range.start)..self.text.byte_to_char(range.end);
         let start = chars.start;
         self.text.remove(chars);
@@ -330,6 +364,43 @@ mod tests {
         doc.redo();
         assert_eq!(doc.snapshot().text(), "я🦀\ne\u{301}");
         assert_eq!(doc.version(), 3);
+    }
+
+    #[test]
+    fn secondary_selection_tracks_edits_in_either_view() {
+        let mut doc = Document::new("a🦀bc");
+        let secondary = Selection { anchor: 7, head: 5 };
+        doc.set_secondary_selection(Some(secondary));
+        doc.replace(0..1, "ёж");
+        assert_eq!(
+            doc.secondary_selection(),
+            Some(Selection {
+                anchor: 10,
+                head: 8
+            })
+        );
+
+        doc.swap_selections();
+        assert_eq!(
+            doc.selection(),
+            Selection {
+                anchor: 10,
+                head: 8
+            }
+        );
+        assert_eq!(doc.secondary_selection(), Some(Selection::caret(4)));
+        doc.undo();
+        assert_eq!(doc.snapshot().text(), "a🦀bc");
+        assert_eq!(doc.secondary_selection(), Some(Selection::caret(1)));
+        doc.redo();
+        assert_eq!(doc.snapshot().text(), "ёж🦀bc");
+        assert_eq!(doc.secondary_selection(), Some(Selection::caret(4)));
+
+        doc.swap_selections();
+        doc.set_secondary_selection(Some(Selection::caret(8)));
+        doc.replace(4..9, "");
+        assert_eq!(doc.snapshot().text(), "ёжc");
+        assert_eq!(doc.secondary_selection(), Some(Selection::caret(4)));
     }
 
     #[test]

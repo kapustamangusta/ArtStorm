@@ -11,21 +11,40 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::{ArtStorm, PickerMode, PickerResult, find::FindField, ui::Palette};
+use crate::{
+    ArtStorm, PickerMode, PickerResult,
+    find::FindField,
+    pane::{PaneId, SplitDirection},
+    ui::Palette,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InputSurface {
-    Editor,
+    Editor(PaneId),
     Picker,
     Find(FindField),
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Viewport {
     y: f32,
     x: f32,
     desired_column: Option<usize>,
     reveal: bool,
+}
+
+impl Viewport {
+    pub fn revealing() -> Self {
+        Self {
+            reveal: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn reveal_caret(&mut self) {
+        self.reveal = true;
+        self.desired_column = None;
+    }
 }
 
 pub(crate) struct EditorLayout {
@@ -137,6 +156,9 @@ enum Command {
     CloseTab,
     NextTab,
     PreviousTab,
+    Split(SplitDirection),
+    NextPane,
+    MergePanes,
     CommandPalette,
     Picker,
     FindSymbol,
@@ -161,6 +183,7 @@ enum CommandScope {
     File,
     Rust,
     Project,
+    Split,
 }
 
 #[derive(Default)]
@@ -168,6 +191,7 @@ struct CommandContext {
     file: bool,
     rust: bool,
     project: bool,
+    split: bool,
 }
 
 pub(crate) struct PaletteCommand {
@@ -184,6 +208,7 @@ impl PaletteCommand {
             CommandScope::File => context.file,
             CommandScope::Rust => context.rust,
             CommandScope::Project => context.project,
+            CommandScope::Split => context.split,
         }
     }
 
@@ -269,6 +294,10 @@ commands! {
     CloseTab => ["ctrl-w"] => Command::CloseTab; "Закрыть вкладку", File,
     NextTab => ["ctrl-tab"] => Command::NextTab; "Следующая вкладка", File,
     PreviousTab => ["ctrl-shift-tab"] => Command::PreviousTab; "Предыдущая вкладка", File,
+    SplitRight => ["ctrl-f2"] => Command::Split(SplitDirection::Right); "Разделить редактор вправо", Global,
+    SplitDown => ["ctrl-shift-f2"] => Command::Split(SplitDirection::Down); "Разделить редактор вниз", Global,
+    NextPane => ["ctrl-f3"] => Command::NextPane; "Переключить область редактора", Split,
+    MergePanes => ["ctrl-shift-f3"] => Command::MergePanes; "Объединить области редактора", Split,
     Diagnostics => ["ctrl-shift-m"] => Command::Diagnostics; "Диагностика текущего файла", File,
     Definition => ["f12"] => Command::Definition; "Перейти к определению в Rust", Rust,
     Completion => ["ctrl-space"] => Command::Complete; "Показать дополнения кода Rust", Rust,
@@ -317,6 +346,7 @@ impl ArtStorm {
             file: tab.is_some(),
             rust: tab.is_some_and(|tab| tab.uri.is_some()),
             project: self.root.is_some(),
+            split: self.panes.len() > 1,
         }
     }
 
@@ -468,22 +498,35 @@ impl ArtStorm {
             Command::OpenFolder => self.choose_path(true, window, cx),
             Command::CloseTab => {
                 if !self.close_picker(window, cx)
-                    && let Some(index) = self.active
+                    && let Some(id) = self.active_pane().selected
                 {
-                    self.close_tab(index, window, cx);
+                    self.close_tab(self.active_pane, id, window, cx);
                 }
             }
             Command::NextTab | Command::PreviousTab => {
-                if let Some(index) = self.active {
-                    let count = self.tabs.len();
+                let pane = self.active_pane();
+                if let Some(index) = pane
+                    .tabs
+                    .iter()
+                    .position(|tab| Some(tab.buffer) == pane.selected)
+                {
+                    let count = pane.tabs.len();
                     let offset = if matches!(command, Command::NextTab) {
                         1
                     } else {
                         count - 1
                     };
-                    self.select_tab((index + offset) % count, window, cx);
+                    self.select_tab(
+                        pane.id,
+                        pane.tabs[(index + offset) % count].buffer,
+                        window,
+                        cx,
+                    );
                 }
             }
+            Command::Split(direction) => self.split(direction, window, cx),
+            Command::NextPane => self.next_pane(window, cx),
+            Command::MergePanes => self.merge_panes(window, cx),
             Command::CommandPalette => self.open_picker(PickerMode::Commands, window, cx),
             Command::Picker => self.open_picker(PickerMode::Files, window, cx),
             Command::FindSymbol => self.open_picker(PickerMode::Symbols, window, cx),
@@ -497,10 +540,10 @@ impl ArtStorm {
                 self.refresh_index(window, cx);
                 self.refresh_git(window, cx);
             }
-            Command::Definition if surface == InputSurface::Editor => {
+            Command::Definition if matches!(surface, InputSurface::Editor(_)) => {
                 self.language_request(lsp::Request::Definition, cx)
             }
-            Command::Complete if surface == InputSurface::Editor => {
+            Command::Complete if matches!(surface, InputSurface::Editor(_)) => {
                 self.language_request(lsp::Request::Completion, cx)
             }
             Command::Definition | Command::Complete => {}
@@ -515,11 +558,13 @@ impl ArtStorm {
         let old_height = self.font_size + 8.0;
         self.font_size = (self.font_size + amount).clamp(9.0, 32.0);
         let ratio = (self.font_size + 8.0) / old_height;
-        for tab in &mut self.tabs {
-            tab.viewport.y *= ratio;
-        }
-        if let Some(tab) = self.tab_mut() {
-            tab.viewport.reveal = true;
+        for pane in &mut self.panes {
+            for tab in &mut pane.tabs {
+                tab.viewport.y *= ratio;
+            }
+            if let Some(tab) = pane.selected_view_mut() {
+                tab.viewport.reveal = true;
+            }
         }
         cx.notify();
     }
@@ -538,8 +583,11 @@ impl ArtStorm {
     }
 
     fn move_caret(&mut self, motion: Motion, extend: bool, cx: &mut Context<Self>) {
-        let desired = self.tab().and_then(|tab| tab.viewport.desired_column);
-        let page = self.editor_layout.as_ref().map_or(20, |layout| {
+        let pane = self.active_pane();
+        let desired = pane
+            .selected_view()
+            .and_then(|tab| tab.viewport.desired_column);
+        let page = pane.layout.as_ref().map_or(20, |layout| {
             (f32::from(layout.bounds.size.height) / f32::from(layout.row_height))
                 .floor()
                 .max(1.0) as isize
@@ -589,8 +637,8 @@ impl ArtStorm {
             head: byte,
         });
         self.input_selection_changed(cx);
-        if self.input_surface() == InputSurface::Editor
-            && let Some(tab) = self.tab_mut()
+        if matches!(self.input_surface(), InputSurface::Editor(_))
+            && let Some(tab) = self.active_pane_mut().selected_view_mut()
         {
             tab.viewport.desired_column = next_column;
         }
@@ -606,15 +654,14 @@ impl ArtStorm {
 
     pub(crate) fn selection_changed(&mut self, cx: &mut Context<Self>) {
         self.suggestions = None;
-        if let Some(tab) = self.tab_mut() {
-            tab.viewport.reveal = true;
-            tab.viewport.desired_column = None;
+        if let Some(tab) = self.active_pane_mut().selected_view_mut() {
+            tab.viewport.reveal_caret();
         }
         cx.notify();
     }
 
     fn input_selection_changed(&mut self, cx: &mut Context<Self>) {
-        if self.input_surface() == InputSurface::Editor {
+        if matches!(self.input_surface(), InputSurface::Editor(_)) {
             self.selection_changed(cx);
         } else {
             cx.notify();
@@ -623,7 +670,7 @@ impl ArtStorm {
 
     fn input_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
         match self.input_surface() {
-            InputSurface::Editor => self.document_changed(window, cx),
+            InputSurface::Editor(_) => self.document_changed(window, cx),
             InputSurface::Picker => self.search_picker(window, cx),
             InputSurface::Find(FindField::Query) => self.refresh_find(window, cx),
             InputSurface::Find(FindField::Replacement) => {}
@@ -658,9 +705,9 @@ impl ArtStorm {
                     .as_ref()
                     .filter(|layout| layout.version == field.document.version())
             }
-            InputSurface::Editor => {
+            InputSurface::Editor(pane) => {
                 let tab = self.tab()?;
-                self.editor_layout.as_ref().filter(|layout| {
+                self.pane(pane)?.layout.as_ref().filter(|layout| {
                     layout.version == tab.file.document.version() && layout.tab_id == Some(tab.id)
                 })
             }
@@ -674,6 +721,9 @@ impl ArtStorm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let InputSurface::Editor(pane) = surface {
+            self.focus_pane(pane, window, cx);
+        }
         if self.input_surface() != surface {
             if let Some(doc) = self.input_mut() {
                 doc.commit_composition();
@@ -755,20 +805,29 @@ impl ArtStorm {
         self.input_selection_changed(cx);
     }
 
-    fn scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn scroll(&mut self, pane: PaneId, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
         let height = self.font_size + 8.0;
-        let visible_height = self
-            .editor_layout
+        let Some(editor) = self.pane(pane) else {
+            return;
+        };
+        let line_count = editor
+            .selected
+            .and_then(|id| self.buffer(id))
+            .map_or(0, |tab| tab.file.document.line_count());
+        let visible_height = editor
+            .layout
             .as_ref()
             .map_or(0.0, |layout| f32::from(layout.bounds.size.height));
         let delta = event.delta.pixel_delta(px(height));
-        if let Some(tab) = self.tab_mut() {
+        if let Some(tab) = self
+            .pane_mut(pane)
+            .and_then(|editor| editor.selected_view_mut())
+        {
             if event.modifiers.shift {
                 tab.viewport.x = (tab.viewport.x - f32::from(delta.x + delta.y)).max(0.0);
             } else {
                 tab.viewport.x = (tab.viewport.x - f32::from(delta.x)).max(0.0);
-                let max_y =
-                    (height * tab.file.document.line_count() as f32 - visible_height).max(0.0);
+                let max_y = (height * line_count as f32 - visible_height).max(0.0);
                 tab.viewport.y = (tab.viewport.y - f32::from(delta.y)).clamp(0.0, max_y);
             }
             tab.viewport.reveal = false;
@@ -812,10 +871,11 @@ impl ArtStorm {
                                 find.field_mut(field).layout = Some(layout);
                             }
                         }
-                        InputSurface::Editor => {
-                            if view
-                                .edit_started
-                                .is_some_and(|(tab_id, _)| layout.tab_id == Some(tab_id))
+                        InputSurface::Editor(pane) => {
+                            if pane == view.active_pane
+                                && view
+                                    .edit_started
+                                    .is_some_and(|(tab_id, _)| layout.tab_id == Some(tab_id))
                                 && let Some((_, started)) = view.edit_started.take()
                             {
                                 eprintln!(
@@ -823,7 +883,9 @@ impl ArtStorm {
                                     started.elapsed().as_secs_f64() * 1000.0
                                 );
                             }
-                            view.editor_layout = Some(layout)
+                            if let Some(editor) = view.pane_mut(pane) {
+                                editor.layout = Some(layout);
+                            }
                         }
                     });
                 }
@@ -847,8 +909,10 @@ impl ArtStorm {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .child(input);
-        if surface == InputSurface::Editor {
-            panel = panel.on_scroll_wheel(cx.listener(Self::scroll));
+        if let InputSurface::Editor(pane) = surface {
+            panel = panel.on_scroll_wheel(cx.listener(move |view, event, _, cx| {
+                view.scroll(pane, event, cx);
+            }));
         }
         panel
     }
@@ -860,7 +924,7 @@ impl ArtStorm {
         window: &mut Window,
         theme: Palette,
     ) -> Option<(EditorLayout, usize)> {
-        let single_line = surface != InputSurface::Editor;
+        let single_line = !matches!(surface, InputSurface::Editor(_));
         let font_size = if single_line { 14.0 } else { self.font_size };
         let row_height = if single_line {
             bounds.size.height.max(px(24.0))
@@ -872,10 +936,13 @@ impl ArtStorm {
             reveal: true,
             ..Default::default()
         };
-        let find_matches = self.find.as_ref().and_then(|find| find.matches.as_ref());
-        let (document, tab_id, viewport, highlights, diagnostics) = match surface {
+        let find_matches = (surface == InputSurface::Editor(self.active_pane))
+            .then(|| self.find.as_ref()?.matches.as_ref())
+            .flatten();
+        let (document, selection, tab_id, viewport, highlights, diagnostics) = match surface {
             InputSurface::Picker => (
                 &self.picker.as_ref()?.query,
+                self.picker.as_ref()?.query.selection(),
                 None,
                 &mut field_viewport,
                 &[][..],
@@ -883,13 +950,16 @@ impl ArtStorm {
             ),
             InputSurface::Find(field) => (
                 &self.find.as_ref()?.field(field).document,
+                self.find.as_ref()?.field(field).document.selection(),
                 None,
                 &mut field_viewport,
                 &[][..],
                 &[][..],
             ),
-            InputSurface::Editor => {
-                let tab = self.active.and_then(|index| self.tabs.get_mut(index))?;
+            InputSurface::Editor(pane) => {
+                let editor = self.panes.iter_mut().find(|editor| editor.id == pane)?;
+                let view = editor.selected_view_mut()?;
+                let tab = self.buffers.iter().find(|tab| tab.id == view.buffer)?;
                 let text = &tab.file.document;
                 let spans = if tab.highlight_version == Some(text.version()) {
                     &tab.highlights[..]
@@ -898,8 +968,9 @@ impl ArtStorm {
                 };
                 (
                     text,
+                    tab.selection_in(pane),
                     Some(tab.id),
-                    &mut tab.viewport,
+                    &mut view.viewport,
                     spans,
                     &tab.diagnostics[..],
                 )
@@ -910,7 +981,6 @@ impl ArtStorm {
         } else {
             code_font()
         });
-        let selection = document.selection();
         let caret_line = document.line_at(selection.head);
         let gutter = if single_line {
             px(12.0)
@@ -1114,6 +1184,7 @@ mod tests {
             file: true,
             rust: true,
             project: true,
+            split: true,
         };
         for (query, expected) in [
             ("уменьшить", "Ctrl+-"),
@@ -1121,10 +1192,25 @@ mod tests {
             ("обновить", "F5"),
             ("следующая вкладка", "Ctrl+Tab"),
             ("дополнения", "Ctrl+Space"),
+            ("разделить вниз", "Ctrl+Shift+F2"),
+            ("объединить области", "Ctrl+Shift+F3"),
         ] {
             let entry = palette_commands(&context, query).next().unwrap();
             assert_eq!(entry.shortcut(), expected);
         }
+    }
+
+    #[test]
+    fn palette_offers_pane_commands_for_the_current_layout() {
+        let single = CommandContext::default();
+        assert_eq!(palette_commands(&single, "разделить редактор").count(), 2);
+        assert_eq!(palette_commands(&single, "объединить области").count(), 0);
+        let split = CommandContext {
+            split: true,
+            ..single
+        };
+        assert_eq!(palette_commands(&split, "объединить области").count(), 1);
+        assert_eq!(palette_commands(&split, "переключить область").count(), 1);
     }
 }
 
@@ -1370,7 +1456,7 @@ impl EntityInputHandler for ArtStorm {
         cx: &mut Context<Self>,
     ) {
         if self.trace_input
-            && self.input_surface() == InputSurface::Editor
+            && matches!(self.input_surface(), InputSurface::Editor(_))
             && let Some(id) = self.tab().map(|tab| tab.id)
         {
             self.edit_started

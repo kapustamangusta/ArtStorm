@@ -3,6 +3,7 @@
 mod editor;
 mod find;
 mod git;
+mod pane;
 mod project;
 mod ui;
 
@@ -20,17 +21,18 @@ use gpui::{
     WindowOptions, px, size,
 };
 
-use editor::{EditorLayout, InputSurface, PaletteCommand, Viewport};
+use editor::{EditorLayout, InputSurface, PaletteCommand};
 use find::FindBar;
+use pane::{Pane, PaneId, SplitDirection};
 use project::{Folder, TreeRow};
 
 const APP_ICON: &[u8] = include_bytes!("../../../assets/artstorm-256.png");
 
-struct Tab {
+struct Buffer {
     id: u64,
     file: OpenFile,
     uri: Option<String>,
-    viewport: Viewport,
+    selection_pane: PaneId,
     saving: bool,
     syntax: Arc<Mutex<Option<RustSyntax>>>,
     analysis: Option<Task<()>>,
@@ -73,10 +75,12 @@ struct Suggestions {
 struct ArtStorm {
     focus: FocusHandle,
     icon: Arc<Image>,
-    tabs: Vec<Tab>,
-    active: Option<usize>,
+    buffers: Vec<Buffer>,
+    panes: Vec<Pane>,
+    active_pane: PaneId,
+    next_pane_id: PaneId,
+    split_direction: SplitDirection,
     next_tab_id: u64,
-    open_generation: u64,
     root: Option<PathBuf>,
     index: Option<Arc<FileIndex>>,
     root_generation: u64,
@@ -97,7 +101,6 @@ struct ArtStorm {
     closing: bool,
     dark: bool,
     font_size: f32,
-    editor_layout: Option<EditorLayout>,
     picker_layout: Option<EditorLayout>,
     dragging: bool,
     trace_input: bool,
@@ -109,10 +112,12 @@ impl ArtStorm {
         Self {
             focus: cx.focus_handle(),
             icon: Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON.to_vec())),
-            tabs: Vec::new(),
-            active: None,
+            buffers: Vec::new(),
+            panes: vec![Pane::new(0)],
+            active_pane: 0,
+            next_pane_id: 0,
+            split_direction: SplitDirection::Right,
             next_tab_id: 0,
-            open_generation: 0,
             root: None,
             index: None,
             root_generation: 0,
@@ -133,7 +138,6 @@ impl ArtStorm {
             closing: false,
             dark: true,
             font_size: 14.0,
-            editor_layout: None,
             picker_layout: None,
             dragging: false,
             trace_input: std::env::var_os("ARTSTORM_TRACE_INPUT").is_some(),
@@ -141,17 +145,18 @@ impl ArtStorm {
         }
     }
 
-    fn tab(&self) -> Option<&Tab> {
-        self.active.and_then(|index| self.tabs.get(index))
+    fn tab(&self) -> Option<&Buffer> {
+        self.buffer(self.active_pane().selected?)
     }
 
-    fn tab_mut(&mut self) -> Option<&mut Tab> {
-        self.active.and_then(|index| self.tabs.get_mut(index))
+    fn tab_mut(&mut self) -> Option<&mut Buffer> {
+        let id = self.active_pane().selected?;
+        self.buffer_mut(id)
     }
 
     fn input(&self) -> Option<&Document> {
         match self.input_surface() {
-            InputSurface::Editor => self.tab().map(|tab| &tab.file.document),
+            InputSurface::Editor(_) => self.tab().map(|tab| &tab.file.document),
             InputSurface::Picker => self.picker.as_ref().map(|picker| &picker.query),
             InputSurface::Find(field) => self.find.as_ref().map(|find| &find.field(field).document),
         }
@@ -159,7 +164,7 @@ impl ArtStorm {
 
     fn input_mut(&mut self) -> Option<&mut Document> {
         match self.input_surface() {
-            InputSurface::Editor => self.tab_mut().map(|tab| &mut tab.file.document),
+            InputSurface::Editor(_) => self.tab_mut().map(|tab| &mut tab.file.document),
             InputSurface::Picker => self.picker.as_mut().map(|picker| &mut picker.query),
             InputSurface::Find(field) => self
                 .find
@@ -174,7 +179,7 @@ impl ArtStorm {
         } else if let Some(field) = self.find.as_ref().and_then(|find| find.focused) {
             InputSurface::Find(field)
         } else {
-            InputSurface::Editor
+            InputSurface::Editor(self.active_pane)
         }
     }
 }

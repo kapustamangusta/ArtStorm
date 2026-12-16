@@ -2,14 +2,15 @@ use std::path::Path;
 
 use editor_language::{HighlightKind, RustSymbolKind};
 use gpui::{
-    Context, Div, FontWeight, Hsla, ListHorizontalSizingBehavior, Render, Stateful, Window, div,
-    img, prelude::*, px, rgb, uniform_list,
+    Context, Div, FontWeight, Hsla, ListHorizontalSizingBehavior, MouseButton, Render, Stateful,
+    Window, div, img, prelude::*, px, rgb, uniform_list,
 };
 
 use crate::{
     ArtStorm, PickerMode, PickerResult,
     editor::{self, InputSurface},
     find::{FindBar, FindField},
+    pane::{Pane, SplitDirection},
     project::basename,
 };
 
@@ -165,6 +166,15 @@ impl ArtStorm {
                     .items_center()
                     .gap_1()
                     .flex_none()
+                    .child(if self.panes.len() == 1 {
+                        button("split-editor", "Разделить", "", theme).on_click(cx.listener(
+                            |view, _, window, cx| view.split(SplitDirection::Right, window, cx),
+                        ))
+                    } else {
+                        button("merge-editors", "Объединить", "", theme).on_click(
+                            cx.listener(|view, _, window, cx| view.merge_panes(window, cx)),
+                        )
+                    })
                     .child(
                         button("smaller", "A−", "", theme)
                             .on_click(cx.listener(|view, _, _, cx| view.zoom(-1.0, cx))),
@@ -294,47 +304,94 @@ impl ArtStorm {
     }
 
     fn main_panel(&self, theme: Palette, cx: &mut Context<Self>) -> Div {
-        let tabs = self.tabs.iter().enumerate().map(|(index, tab)| {
+        let mut editors = div().flex().flex_1().min_w_0().min_h_0().overflow_hidden();
+        if self.split_direction == SplitDirection::Down {
+            editors = editors.flex_col();
+        }
+        for (index, pane) in self.panes.iter().enumerate() {
+            if index != 0 {
+                let separator = div().flex_none().bg(theme.border);
+                editors = editors.child(if self.split_direction == SplitDirection::Right {
+                    separator.w(px(1.))
+                } else {
+                    separator.h(px(1.))
+                });
+            }
+            editors = editors.child(self.editor_pane(pane, theme, cx));
+        }
+        let mut main = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .when_some(self.find.as_ref(), |panel, find| {
+                panel.child(self.find_panel(find, theme, cx))
+            })
+            .child(editors);
+        if self.git.is_some() {
+            main = main.child(self.git_panel(theme, cx));
+        } else if self.show_diagnostics {
+            main = main.child(self.diagnostics_panel(theme, cx));
+        }
+        main
+    }
+
+    fn editor_pane(&self, pane: &Pane, theme: Palette, cx: &mut Context<Self>) -> Div {
+        let pane_id = pane.id;
+        let focused = pane_id == self.active_pane;
+        let tabs = pane.tabs.iter().filter_map(|view| {
+            let id = view.buffer;
+            let tab = self.buffer(id)?;
             let title = basename(&tab.file.path);
-            let active = self.active == Some(index);
-            div()
-                .id(("tab", index))
-                .flex()
-                .items_center()
-                .gap_2()
-                .h_full()
-                .px_3()
-                .flex_none()
-                .border_r_1()
-                .border_b_2()
-                .border_color(if active { theme.accent } else { theme.border })
-                .text_color(if active { theme.text } else { theme.muted })
-                .bg(if active { theme.editor } else { theme.toolbar })
-                .cursor_pointer()
-                .hover(move |style| style.bg(theme.hover))
-                .on_click(
-                    cx.listener(move |view, _, window, cx| view.select_tab(index, window, cx)),
-                )
-                .child(div().max_w(px(182.)).truncate().child(title))
-                .when(tab.file.dirty(), |element| {
-                    element.child(div().text_color(theme.accent).child("●"))
-                })
-                .child(
-                    div()
-                        .id(("close-tab", index))
-                        .rounded_sm()
-                        .px_1()
-                        .text_color(theme.muted)
-                        .hover(move |style| style.bg(theme.panel).text_color(theme.text))
-                        .child("×")
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            cx.stop_propagation();
-                            view.close_tab(index, window, cx);
-                        })),
-                )
+            let active = pane.selected == Some(id);
+            Some(
+                div()
+                    .id(("tab", id))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h_full()
+                    .px_3()
+                    .flex_none()
+                    .border_r_1()
+                    .border_b_2()
+                    .border_color(if active && focused {
+                        theme.accent
+                    } else if active {
+                        theme.muted
+                    } else {
+                        theme.border
+                    })
+                    .text_color(if active { theme.text } else { theme.muted })
+                    .bg(if active { theme.editor } else { theme.toolbar })
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(theme.hover))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.select_tab(pane_id, id, window, cx);
+                    }))
+                    .child(div().max_w(px(182.)).truncate().child(title))
+                    .when(tab.file.dirty(), |element| {
+                        element.child(div().text_color(theme.accent).child("●"))
+                    })
+                    .child(
+                        div()
+                            .id(("close-tab", id))
+                            .rounded_sm()
+                            .px_1()
+                            .text_color(theme.muted)
+                            .hover(move |style| style.bg(theme.panel).text_color(theme.text))
+                            .child("×")
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                cx.stop_propagation();
+                                view.close_tab(pane_id, id, window, cx);
+                            })),
+                    ),
+            )
         });
         let strip = div()
-            .id("tabs")
+            .id(("tabs", pane_id))
             .flex()
             .items_center()
             .h(px(39.))
@@ -343,70 +400,81 @@ impl ArtStorm {
             .overflow_x_scroll()
             .bg(theme.toolbar)
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(
+                if focused && pane.selected.is_none() && self.panes.len() > 1 {
+                    theme.accent
+                } else {
+                    theme.border
+                },
+            )
             .children(tabs);
         let mut main = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
-            .h_full()
+            .min_h_0()
             .overflow_hidden()
             .child(strip);
-        if self.tab().is_some() {
-            if let Some(find) = &self.find {
-                main = main.child(self.find_panel(find, theme, cx));
-            }
+        if pane.selected.is_some() {
             main = main.child(
                 div()
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(self.canvas(InputSurface::Editor, cx))
-                    .when(self.suggestions.is_some(), |editor| {
+                    .child(self.canvas(InputSurface::Editor(pane_id), cx))
+                    .when(focused && self.suggestions.is_some(), |editor| {
                         editor.child(self.completion_panel(theme, cx))
                     }),
             );
         } else {
             main = main.child(
-                div().flex().flex_1().items_center().justify_center().child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .items_start()
-                        .px_4()
-                        .child(
-                            div()
-                                .text_size(px(26.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(if self.root.is_some() {
-                                    "Выберите файл"
-                                } else {
-                                    "Откройте проект"
-                                }),
-                        )
-                        .child(
-                            button("welcome-folder", "Открыть папку", "Ctrl+Shift+O", theme)
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.choose_path(true, window, cx)
-                                })),
-                        )
-                        .child(
-                            button("welcome-file", "Открыть файл", "Ctrl+O", theme).on_click(
-                                cx.listener(|view, _, window, cx| {
-                                    view.choose_path(false, window, cx)
-                                }),
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _, window, cx| {
+                            view.focus_pane(pane_id, window, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .items_start()
+                            .px_4()
+                            .child(
+                                div()
+                                    .text_size(px(26.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(if self.root.is_some() || self.panes.len() > 1 {
+                                        "Выберите файл"
+                                    } else {
+                                        "Откройте проект"
+                                    }),
+                            )
+                            .child(
+                                button("welcome-folder", "Открыть папку", "Ctrl+Shift+O", theme)
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.focus_pane(pane_id, window, cx);
+                                        view.choose_path(true, window, cx);
+                                    })),
+                            )
+                            .child(
+                                button("welcome-file", "Открыть файл", "Ctrl+O", theme).on_click(
+                                    cx.listener(move |view, _, window, cx| {
+                                        view.focus_pane(pane_id, window, cx);
+                                        view.choose_path(false, window, cx);
+                                    }),
+                                ),
                             ),
-                        ),
-                ),
+                    ),
             );
-        }
-        if self.git.is_some() {
-            main = main.child(self.git_panel(theme, cx));
-        } else if self.show_diagnostics {
-            main = main.child(self.diagnostics_panel(theme, cx));
         }
         main
     }

@@ -11,7 +11,7 @@ use editor_language::{RustSyntax, lsp};
 use editor_workspace::{FileIndex, OpenFile, SaveJob, SaveOutcome, dunce_path, normalize, search};
 use gpui::{Context, PathPromptOptions, PromptLevel, Window};
 
-use crate::{ArtStorm, Picker, PickerMode, PickerResult, Suggestions, Tab, editor::Viewport};
+use crate::{ArtStorm, Buffer, Picker, PickerMode, PickerResult, Suggestions, pane::PaneId};
 
 impl Picker {
     fn filter_symbols(&mut self) {
@@ -100,6 +100,16 @@ pub(crate) fn basename(path: &Path) -> String {
 
 impl ArtStorm {
     pub fn open_initial(&mut self, path: PathBuf, window: &Window, cx: &mut Context<Self>) {
+        self.open_path_in(self.active_pane, path, window, cx);
+    }
+
+    fn open_path_in(
+        &mut self,
+        pane: PaneId,
+        path: PathBuf,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let task = cx.background_executor().spawn(async move {
             let path = dunce_path(&path)?;
             Ok::<_, std::io::Error>((path.is_dir(), path))
@@ -108,7 +118,7 @@ impl ArtStorm {
             let result = task.await;
             let _ = view.update_in(cx, |view, window, cx| match result {
                 Ok((true, path)) => view.set_root(path, window, cx),
-                Ok((false, path)) => view.open_file(path, None, window, cx),
+                Ok((false, path)) => view.open_file_in(pane, path, None, window, cx),
                 Err(error) => view.report(format!("Не удалось открыть путь: {error}"), cx),
             });
         })
@@ -116,6 +126,7 @@ impl ArtStorm {
     }
 
     pub fn choose_path(&mut self, directories: bool, window: &Window, cx: &mut Context<Self>) {
+        let pane = self.active_pane;
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: !directories,
             directories,
@@ -134,7 +145,7 @@ impl ArtStorm {
             let _ = view.update_in(cx, |view, window, cx| match result {
                 Ok(Ok(Some(paths))) => {
                     if let Some(path) = paths.into_iter().next() {
-                        view.open_initial(path, window, cx);
+                        view.open_path_in(pane, path, window, cx);
                     }
                 }
                 Ok(Err(error)) => view.report(format!("Выбор пути: {error:#}"), cx),
@@ -146,7 +157,9 @@ impl ArtStorm {
 
     fn set_root(&mut self, root: PathBuf, window: &Window, cx: &mut Context<Self>) {
         if self.root.as_ref() != Some(&root) {
-            self.open_generation += 1;
+            for pane in &mut self.panes {
+                pane.open_generation += 1;
+            }
             self.root = Some(root);
             self.tree_rows.clear();
             self.expanded.clear();
@@ -161,7 +174,7 @@ impl ArtStorm {
             self.language = None;
             self.language_status.clear();
             self.lsp_generation += 1;
-            for tab in &mut self.tabs {
+            for tab in &mut self.buffers {
                 tab.diagnostics.clear();
             }
             self.ensure_language(window, cx);
@@ -236,12 +249,31 @@ impl ArtStorm {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_generation += 1;
-        let generation = self.open_generation;
-        if let Some(index) = self.tabs.iter().position(|tab| tab.file.path == path) {
-            self.select_tab(index, window, cx);
+        self.open_file_in(self.active_pane, path, target, window, cx);
+    }
+
+    fn open_file_in(
+        &mut self,
+        pane: PaneId,
+        path: PathBuf,
+        target: Option<FileTarget>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.pane_mut(pane) else {
+            return;
+        };
+        editor.open_generation += 1;
+        let generation = editor.open_generation;
+        if let Some(id) = self
+            .buffers
+            .iter()
+            .find(|tab| tab.file.path == path)
+            .map(|tab| tab.id)
+        {
+            self.show_tab(pane, id, window, cx);
             if let Some(target) = target {
-                self.select_target(target, cx);
+                self.select_target(pane, id, target, cx);
             }
             return;
         }
@@ -262,7 +294,10 @@ impl ArtStorm {
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
             let _ = view.update_in(cx, |view, window, cx| {
-                if view.open_generation != generation {
+                if view
+                    .pane(pane)
+                    .is_none_or(|editor| editor.open_generation != generation)
+                {
                     return;
                 }
                 let (file, rust_root) = match result {
@@ -272,29 +307,29 @@ impl ArtStorm {
                         return;
                     }
                 };
-                let (index, added) =
-                    match view.tabs.iter().position(|tab| tab.file.path == file.path) {
-                        Some(index) => (index, false),
-                        None => (view.add_tab(file), true),
-                    };
-                view.select_tab(index, window, cx);
+                let (id, added) = match view.buffers.iter().find(|tab| tab.file.path == file.path) {
+                    Some(tab) => (tab.id, false),
+                    None => (view.add_buffer(file, pane), true),
+                };
+                view.show_tab(pane, id, window, cx);
                 if let Some(target) = target {
-                    view.select_target(target, cx);
+                    view.select_target(pane, id, target, cx);
                 }
-                let id = view.tabs[index].id;
                 let existing_language = view.language.is_some();
+                let tab = view.buffer(id).unwrap();
                 if view.root.is_none() && view.lsp_root.is_none() {
                     view.lsp_root = rust_root.or_else(|| {
-                        view.tabs[index].uri.as_ref()?;
-                        view.tabs[index].file.path.parent().map(Path::to_owned)
+                        tab.uri.as_ref()?;
+                        tab.file.path.parent().map(Path::to_owned)
                     });
                 }
                 view.ensure_language(window, cx);
+                let tab = view.buffer(id).unwrap();
                 if existing_language
-                    && let (Some(client), Some(uri)) = (&view.language, &view.tabs[index].uri)
+                    && let (Some(client), Some(uri)) = (&view.language, &tab.uri)
                     && added
                 {
-                    client.open(uri.clone(), view.tabs[index].file.document.snapshot());
+                    client.open(uri.clone(), tab.file.document.snapshot());
                 }
                 if added {
                     view.schedule_analysis(id, window, cx);
@@ -305,10 +340,10 @@ impl ArtStorm {
         .detach();
     }
 
-    fn select_target(&mut self, target: FileTarget, cx: &mut Context<Self>) {
+    fn select_target(&mut self, pane: PaneId, id: u64, target: FileTarget, cx: &mut Context<Self>) {
         let encoding = self.encoding.unwrap_or_default();
-        let Some(tab) = self.tab_mut() else { return };
-        let doc = &mut tab.file.document;
+        let tab = self.buffer_mut(id).unwrap();
+        let doc = &tab.file.document;
         let selection = match target {
             FileTarget::Definition(target) => Selection::caret(encoding.byte(doc, target.position)),
             FileTarget::Match { hit, query } => {
@@ -325,22 +360,32 @@ impl ArtStorm {
                 }
             }
         };
-        doc.select(selection);
-        self.selection_changed(cx);
+        tab.select_in(pane, selection);
+        if pane == self.active_pane {
+            self.selection_changed(cx);
+        } else {
+            self.pane_mut(pane)
+                .unwrap()
+                .selected_view_mut()
+                .unwrap()
+                .viewport
+                .reveal_caret();
+            cx.notify();
+        }
     }
 
-    fn add_tab(&mut self, file: OpenFile) -> usize {
+    fn add_buffer(&mut self, file: OpenFile, pane: PaneId) -> u64 {
         let uri = if file.path.extension().is_some_and(|ext| ext == "rs") {
             lsp::file_uri(&file.path)
         } else {
             None
         };
         self.next_tab_id += 1;
-        self.tabs.push(Tab {
+        self.buffers.push(Buffer {
             id: self.next_tab_id,
             file,
             uri,
-            viewport: Viewport::default(),
+            selection_pane: pane,
             saving: false,
             syntax: Arc::new(Mutex::new(None)),
             analysis: None,
@@ -348,29 +393,26 @@ impl ArtStorm {
             highlight_version: None,
             diagnostics: Vec::new(),
         });
-        self.tabs.len() - 1
+        self.next_tab_id
     }
 
-    pub fn select_tab(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) {
-        self.open_generation += 1;
-        if let Some(tab) = self.tab_mut() {
-            tab.file.document.commit_composition();
+    pub fn close_tab(
+        &mut self,
+        pane: PaneId,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.other_pane_with_buffer(pane, id).is_some() {
+            self.remove_tab(pane, id, window, cx);
+            return;
         }
-        self.active = Some(index);
-        self.picker = None;
-        self.suggestions = None;
-        self.refresh_find(window, cx);
-        cx.notify();
-    }
-
-    pub fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let tab = &self.tabs[index];
+        let Some(tab) = self.buffer(id) else { return };
         if tab.saving {
             self.report("Дождитесь сохранения файла", cx);
             return;
         }
-        if tab.file.dirty() {
-            let id = tab.id;
+        if tab.file.dirty() || tab.file.document.marked_range().is_some() {
             let name = basename(&tab.file.path);
             let answer = window.prompt(
                 PromptLevel::Warning,
@@ -382,64 +424,63 @@ impl ArtStorm {
             cx.spawn_in(window, async move |view, cx| {
                 if answer.await == Ok(1) {
                     let _ = view.update_in(cx, |view, window, cx| {
-                        if let Some(index) =
-                            view.tabs.iter().position(|tab| tab.id == id && !tab.saving)
+                        if view.buffer(id).is_some_and(|tab| !tab.saving)
+                            || view.other_pane_with_buffer(pane, id).is_some()
                         {
-                            view.remove_tab(index, window, cx);
+                            view.remove_tab(pane, id, window, cx);
                         }
                     });
                 }
             })
             .detach();
         } else {
-            self.remove_tab(index, window, cx);
+            self.remove_tab(pane, id, window, cx);
         }
     }
 
-    fn remove_tab(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) {
-        if self.active == Some(index)
-            && self
-                .picker
-                .as_ref()
-                .is_some_and(|picker| picker.mode == PickerMode::Symbols)
-        {
-            self.picker = None;
-        }
-        let tab = self.tabs.remove(index);
-        if let (Some(client), Some(uri)) = (&self.language, tab.uri) {
-            client.close(uri);
-        }
-        self.active = match self.active {
-            _ if self.tabs.is_empty() => None,
-            Some(active) if active >= index => Some(
-                active
-                    .saturating_sub(usize::from(active > index))
-                    .min(self.tabs.len() - 1),
-            ),
-            active => active,
+    fn other_pane_with_buffer(&self, pane: PaneId, id: u64) -> Option<PaneId> {
+        self.panes
+            .iter()
+            .find(|other| other.id != pane && other.tabs.iter().any(|view| view.buffer == id))
+            .map(|other| other.id)
+    }
+
+    fn remove_tab(&mut self, pane: PaneId, id: u64, window: &Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.pane(pane) else {
+            return;
         };
-        self.suggestions = None;
-        if self.active.is_none() {
-            self.find = None;
-        } else {
-            self.refresh_find(window, cx);
+        if !editor.tabs.iter().any(|view| view.buffer == id) {
+            return;
         }
-        if self
-            .picker
-            .as_ref()
-            .is_some_and(|picker| picker.mode == PickerMode::Commands)
-        {
-            self.search_commands();
+        let active = pane == self.active_pane && editor.selected == Some(id);
+        if active {
+            self.release_input();
+        }
+        let editor = self.pane_mut(pane).unwrap();
+        editor.remove(id);
+        if let Some(other) = self.other_pane_with_buffer(pane, id) {
+            self.buffer_mut(id).unwrap().keep_selection(other);
+        } else if let Some(index) = self.buffers.iter().position(|tab| tab.id == id) {
+            let tab = self.buffers.remove(index);
+            if let (Some(client), Some(uri)) = (&self.language, tab.uri) {
+                client.close(uri);
+            }
+        }
+        if active {
+            self.sync_editor_context(window, cx);
         }
         cx.notify();
     }
 
     pub fn can_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.tabs.iter().any(|tab| tab.saving) {
+        if let Some(tab) = self.tab_mut() {
+            tab.file.document.commit_composition();
+        }
+        if self.buffers.iter().any(|tab| tab.saving) {
             self.report("Дождитесь сохранения файлов", cx);
             return false;
         }
-        if self.tabs.iter().all(|tab| !tab.file.dirty()) {
+        if self.buffers.iter().all(|tab| !tab.file.dirty()) {
             return true;
         }
         if !self.closing {
@@ -455,7 +496,7 @@ impl ArtStorm {
                 let exit = answer.await == Ok(1);
                 let _ = view.update_in(cx, |view, window, _cx| {
                     view.closing = false;
-                    if exit && view.tabs.iter().all(|tab| !tab.saving) {
+                    if exit && view.buffers.iter().all(|tab| !tab.saving) {
                         window.remove_window();
                     }
                 });
@@ -467,6 +508,7 @@ impl ArtStorm {
 
     pub fn save_active(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tab_mut() else { return };
+        tab.file.document.commit_composition();
         if tab.saving || !tab.file.dirty() {
             return;
         }
@@ -494,7 +536,7 @@ impl ArtStorm {
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
             let _ = view.update_in(cx, |view, window, cx| {
-                let Some(tab) = view.tabs.iter_mut().find(|tab| tab.id == id) else {
+                let Some(tab) = view.buffers.iter_mut().find(|tab| tab.id == id) else {
                     return;
                 };
                 match result {
@@ -530,7 +572,7 @@ impl ArtStorm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
+        let Some(tab) = self.buffers.iter().find(|tab| tab.id == id) else {
             return;
         };
         let path = tab.file.path.to_string_lossy();
@@ -548,7 +590,7 @@ impl ArtStorm {
         cx.spawn_in(window, async move |view, cx| {
             let overwrite = answer.await == Ok(1);
             let _ = view.update_in(cx, |view, window, cx| {
-                let Some(tab) = view.tabs.iter_mut().find(|tab| tab.id == id) else {
+                let Some(tab) = view.buffers.iter_mut().find(|tab| tab.id == id) else {
                     return;
                 };
                 if overwrite {
@@ -676,7 +718,7 @@ impl ArtStorm {
         let index = index.clone();
         let root = root.clone();
         let buffers = if mode == PickerMode::Text {
-            self.tabs
+            self.buffers
                 .iter()
                 .filter_map(|tab| {
                     let path = tab.file.path.strip_prefix(&root).ok()?;
@@ -770,7 +812,7 @@ impl ArtStorm {
     }
 
     fn ensure_language(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.language.is_some() || !self.tabs.iter().any(|tab| tab.uri.is_some()) {
+        if self.language.is_some() || !self.buffers.iter().any(|tab| tab.uri.is_some()) {
             return;
         }
         let Some(root) = self.root.clone().or_else(|| self.lsp_root.clone()) else {
@@ -779,7 +821,7 @@ impl ArtStorm {
         self.lsp_generation += 1;
         let generation = self.lsp_generation;
         let (client, events) = lsp::Client::start(root);
-        for tab in &self.tabs {
+        for tab in &self.buffers {
             if let Some(uri) = &tab.uri {
                 client.open(uri.clone(), tab.file.document.snapshot());
             }
@@ -805,7 +847,7 @@ impl ArtStorm {
 
     pub fn schedule_analysis(&mut self, id: u64, window: &Window, cx: &mut Context<Self>) {
         let Some(tab) = self
-            .tabs
+            .buffers
             .iter_mut()
             .find(|tab| tab.id == id && tab.uri.is_some())
         else {
@@ -818,7 +860,7 @@ impl ArtStorm {
         tab.analysis = Some(cx.spawn_in(window, async move |view, cx| {
             executor.timer(Duration::from_millis(65)).await;
             let send = view.update_in(cx, |view, _, _| {
-                if let Some(tab) = view.tabs.iter().find(|tab| tab.id == id)
+                if let Some(tab) = view.buffers.iter().find(|tab| tab.id == id)
                     && tab.file.document.version() == version
                     && let (Some(client), Some(uri)) = (&view.language, &tab.uri)
                 {
@@ -839,7 +881,7 @@ impl ArtStorm {
                 .await;
             let _ = view.update_in(cx, |view, _, cx| {
                 if let Some(tab) = view
-                    .tabs
+                    .buffers
                     .iter_mut()
                     .find(|tab| tab.id == id && tab.file.document.version() == version)
                     && let Some(highlights) = highlights
@@ -873,12 +915,19 @@ impl ArtStorm {
             return;
         };
         client.change(uri.clone(), tab.file.document.snapshot());
-        client.request(uri.clone(), &tab.file.document, encoding, kind);
+        client.request(
+            uri.clone(),
+            &tab.file.document,
+            encoding,
+            kind,
+            self.active_pane,
+        );
         self.report("Запрос к rust-analyzer…", cx);
     }
 
-    fn query_is_current(&self, uri: &str, version: u64, caret: usize) -> bool {
-        self.picker.is_none()
+    fn query_is_current(&self, uri: &str, version: u64, caret: usize, pane: PaneId) -> bool {
+        self.active_pane == pane
+            && self.picker.is_none()
             && self.tab().is_some_and(|tab| {
                 tab.uri.as_deref() == Some(uri)
                     && tab.file.document.version() == version
@@ -901,7 +950,7 @@ impl ArtStorm {
                 version,
                 items,
             } => {
-                if let Some(tab) = self.tabs.iter_mut().find(|tab| {
+                if let Some(tab) = self.buffers.iter_mut().find(|tab| {
                     tab.uri.as_deref() == Some(&uri) && tab.file.document.version() == version
                 }) {
                     tab.diagnostics = items;
@@ -911,8 +960,9 @@ impl ArtStorm {
                 uri,
                 version,
                 caret,
+                context,
                 target,
-            } if self.query_is_current(&uri, version, caret) => {
+            } if self.query_is_current(&uri, version, caret, context) => {
                 if let Some(target) = target {
                     self.open_file(
                         target.path.clone(),
@@ -928,8 +978,9 @@ impl ArtStorm {
                 uri,
                 version,
                 caret,
+                context,
                 items,
-            } if self.query_is_current(&uri, version, caret) => {
+            } if self.query_is_current(&uri, version, caret, context) => {
                 self.message = if items.is_empty() {
                     "Нет вариантов".to_owned()
                 } else {
@@ -958,12 +1009,13 @@ impl ArtStorm {
                 uri,
                 version,
                 caret,
+                context,
                 kind,
                 message,
             } if if kind == lsp::Request::Formatting {
                 self.formatting_is_current(&uri, version)
             } else {
-                self.query_is_current(&uri, version, caret)
+                self.query_is_current(&uri, version, caret, context)
             } =>
             {
                 self.message = message;

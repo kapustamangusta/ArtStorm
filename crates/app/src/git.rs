@@ -31,6 +31,7 @@ impl ArtStorm {
     }
 
     pub fn refresh_git(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let selected = self.active_pane().selected;
         let (Some(root), Some(panel)) = (self.root.clone(), &mut self.git) else {
             return;
         };
@@ -40,8 +41,9 @@ impl ArtStorm {
         panel.status = "Чтение статуса Git…".to_owned();
         panel.diff_status.clear();
         let preferred = panel.selected.clone().or_else(|| {
-            self.active
-                .and_then(|index| self.tabs.get(index))?
+            self.buffers
+                .iter()
+                .find(|tab| Some(tab.id) == selected)?
                 .file
                 .path
                 .strip_prefix(&root)

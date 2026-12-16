@@ -100,12 +100,14 @@ pub enum Event {
         uri: String,
         version: u64,
         caret: usize,
+        context: u64,
         target: Option<Location>,
     },
     Completion {
         uri: String,
         version: u64,
         caret: usize,
+        context: u64,
         items: Vec<Completion>,
     },
     Formatting {
@@ -117,6 +119,7 @@ pub enum Event {
         uri: String,
         version: u64,
         caret: usize,
+        context: u64,
         kind: Request,
         message: String,
     },
@@ -137,6 +140,7 @@ struct Query {
     uri: String,
     version: u64,
     caret: usize,
+    context: u64,
     position: Position,
     kind: Request,
 }
@@ -174,12 +178,20 @@ impl Client {
         let _ = self.sender.send(Message::Close(uri));
     }
 
-    pub fn request(&self, uri: String, document: &Document, encoding: Encoding, kind: Request) {
+    pub fn request(
+        &self,
+        uri: String,
+        document: &Document,
+        encoding: Encoding,
+        kind: Request,
+        context: u64,
+    ) {
         let caret = document.selection().head;
         let _ = self.sender.send(Message::Request(Query {
             uri,
             version: document.version(),
             caret,
+            context,
             position: encoding.position(document, caret),
             kind,
         }));
@@ -476,6 +488,7 @@ fn response(query: Query, value: Value) -> Event {
         uri,
         version,
         caret,
+        context,
         kind,
         ..
     } = query;
@@ -484,6 +497,7 @@ fn response(query: Query, value: Value) -> Event {
             uri,
             version,
             caret,
+            context,
             kind,
             message: message.to_owned(),
         };
@@ -500,6 +514,7 @@ fn response(query: Query, value: Value) -> Event {
                 uri,
                 version,
                 caret,
+                context,
                 target,
             }
         }
@@ -516,6 +531,7 @@ fn response(query: Query, value: Value) -> Event {
                 uri,
                 version,
                 caret,
+                context,
                 items,
             }
         }
@@ -535,6 +551,7 @@ fn response(query: Query, value: Value) -> Event {
                     uri,
                     version,
                     caret,
+                    context,
                     kind,
                     message: format!("Некорректный ответ форматирования: {error}"),
                 },
@@ -801,13 +818,13 @@ mod tests {
                 && let Some(encoding) = encoding
             {
                 if !definition {
-                    client.request(uri.clone(), &document, encoding, Request::Definition);
+                    client.request(uri.clone(), &document, encoding, Request::Definition, 0);
                 }
                 if !completion {
-                    client.request(uri.clone(), &document, encoding, Request::Completion);
+                    client.request(uri.clone(), &document, encoding, Request::Completion, 0);
                 }
                 if !formatting {
-                    client.request(uri.clone(), &document, encoding, Request::Formatting);
+                    client.request(uri.clone(), &document, encoding, Request::Formatting, 0);
                 }
                 next_request = Instant::now() + Duration::from_secs(1);
             }

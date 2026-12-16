@@ -3,7 +3,7 @@ use std::{ops::Range, time::Duration};
 use editor_core::{Document, Selection};
 use gpui::{Context, Task, Window};
 
-use crate::{ArtStorm, editor::EditorLayout};
+use crate::{ArtStorm, editor::EditorLayout, pane::PaneId};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FindField {
@@ -37,6 +37,7 @@ pub(crate) struct FindBar {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SearchKey {
+    pane: PaneId,
     tab: u64,
     version: u64,
     query_version: u64,
@@ -231,11 +232,16 @@ impl ArtStorm {
     }
 
     pub fn refresh_find(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let (Some(index), Some(bar)) = (self.active, &mut self.find) else {
+        let pane = self.active_pane;
+        let Some(id) = self.active_pane().selected else {
             return;
         };
-        let tab = &self.tabs[index];
+        let (Some(tab), Some(bar)) = (self.buffers.iter().find(|tab| tab.id == id), &mut self.find)
+        else {
+            return;
+        };
         let key = SearchKey {
+            pane,
             tab: tab.id,
             version: tab.file.document.version(),
             query_version: bar.query.document.version(),
@@ -306,12 +312,19 @@ impl ArtStorm {
     }
 
     pub fn replace_matches(&mut self, all: bool, window: &Window, cx: &mut Context<Self>) {
-        let (Some(index), Some(bar)) = (self.active, &mut self.find) else {
+        let pane = self.active_pane;
+        let Some(id) = self.active_pane().selected else {
             return;
         };
-        let tab = &mut self.tabs[index];
+        let (Some(tab), Some(bar)) = (
+            self.buffers.iter_mut().find(|tab| tab.id == id),
+            &mut self.find,
+        ) else {
+            return;
+        };
         let document = &mut tab.file.document;
         let key = SearchKey {
+            pane,
             tab: tab.id,
             version: document.version(),
             query_version: bar.query.document.version(),
