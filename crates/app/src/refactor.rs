@@ -289,6 +289,7 @@ impl ArtStorm {
                 id
             };
             changed.push(id);
+            self.checkpoint(id, window, cx);
             self.schedule_analysis(id, window, cx);
         }
         if !changed.is_empty() {

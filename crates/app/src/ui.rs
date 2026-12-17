@@ -753,6 +753,21 @@ impl ArtStorm {
                             }),
                         ))
                     })
+                    .when(self.recovery.error.is_some(), |bar| {
+                        bar.child(
+                            button("recovery-error", "Журнал правок", "", theme)
+                                .text_color(theme.error)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    let _ = window.prompt(
+                                        PromptLevel::Warning,
+                                        "Журнал правок",
+                                        view.recovery.error.as_deref(),
+                                        &["Закрыть"],
+                                        cx,
+                                    );
+                                })),
+                        )
+                    })
                     .when(self.root.is_some(), |bar| {
                         bar.child(button("terminal", "Терминал", "", theme).on_click(
                             cx.listener(|view, _, window, cx| view.toggle_terminal(window, cx)),

@@ -208,6 +208,17 @@ impl Document {
         }
     }
 
+    pub fn committed_snapshot(&self) -> Snapshot {
+        let Some(composition) = &self.composition else {
+            return self.snapshot();
+        };
+        Snapshot {
+            text: composition.original.clone(),
+            version: self.version,
+            revision: self.revision,
+        }
+    }
+
     pub fn version(&self) -> u64 {
         self.version
     }

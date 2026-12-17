@@ -45,6 +45,10 @@ impl OpenFile {
     pub fn load(path: &Path) -> Result<Self> {
         let path = dunce_path(path)?;
         let bytes = fs::read(&path).with_context(|| format!("Чтение {}", path.display()))?;
+        Self::from_bytes(path, bytes.into())
+    }
+
+    fn from_bytes(path: PathBuf, bytes: Arc<[u8]>) -> Result<Self> {
         let text = std::str::from_utf8(&bytes).context("Файл должен быть в UTF-8")?;
         let bom = text.starts_with('\u{feff}');
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -59,13 +63,37 @@ impl OpenFile {
             path,
             document: Document::new(&normalize(text)),
             format: FileFormat { ending, bom },
-            disk: bytes.into(),
+            disk: bytes,
             saved_revision: 0,
         })
     }
 
     pub fn dirty(&self) -> bool {
         self.document.revision() != self.saved_revision || self.document.marked_range().is_some()
+    }
+
+    pub fn recovery_snapshot(&self) -> Option<(Arc<[u8]>, Snapshot)> {
+        (self.document.revision() != self.saved_revision)
+            .then(|| (self.disk.clone(), self.document.committed_snapshot()))
+    }
+
+    pub fn recover(path: PathBuf, base: Arc<[u8]>, text: &str) -> Result<Option<Self>> {
+        let mut file = Self::from_bytes(path, base)?;
+        file.document.replace_and_select(
+            0..file.document.len(),
+            text,
+            editor_core::Selection::caret(0),
+        );
+        if !file.dirty() {
+            return Ok(None);
+        }
+        // A crash can interrupt cleanup after the editor has already saved the draft.
+        if fs::read(&file.path)
+            .is_ok_and(|bytes| bytes == file.format.encode(&file.document.snapshot()))
+        {
+            return Ok(None);
+        }
+        Ok(Some(file))
     }
 
     pub fn save_job(&mut self) -> SaveJob {
@@ -105,19 +133,14 @@ pub enum SaveOutcome {
     Conflict(Option<Arc<[u8]>>),
 }
 
-impl SaveJob {
-    pub fn run(self) -> Result<SaveOutcome> {
-        let expected = Some(self.expected.clone());
-        self.run_with_expected(expected)
-    }
-
-    pub fn run_with_expected(self, expected: Option<Arc<[u8]>>) -> Result<SaveOutcome> {
+impl FileFormat {
+    fn encode(self, snapshot: &Snapshot) -> Vec<u8> {
         let mut bytes = Vec::new();
-        if self.format.bom {
+        if self.bom {
             bytes.extend_from_slice(b"\xef\xbb\xbf");
         }
-        for chunk in self.snapshot.chunks() {
-            match self.format.ending {
+        for chunk in snapshot.chunks() {
+            match self.ending {
                 LineEnding::Lf => bytes.extend_from_slice(chunk.as_bytes()),
                 LineEnding::Crlf => {
                     for (index, line) in chunk.split('\n').enumerate() {
@@ -129,6 +152,18 @@ impl SaveJob {
                 }
             }
         }
+        bytes
+    }
+}
+
+impl SaveJob {
+    pub fn run(self) -> Result<SaveOutcome> {
+        let expected = Some(self.expected.clone());
+        self.run_with_expected(expected)
+    }
+
+    pub fn run_with_expected(self, expected: Option<Arc<[u8]>>) -> Result<SaveOutcome> {
+        let bytes = self.format.encode(&self.snapshot);
         let mut staged = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
         staged.write_all(&bytes)?;
         let on_disk = match fs::read(&self.path) {

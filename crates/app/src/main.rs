@@ -9,6 +9,7 @@ mod multicursor;
 mod pane;
 mod project;
 mod quick_fix;
+mod recovery;
 mod refactor;
 mod settings;
 mod terminal;
@@ -45,6 +46,7 @@ struct Buffer {
     server_key: Option<ServerKey>,
     selection_pane: PaneId,
     saving: bool,
+    recovery: Option<Arc<recovery::Entry>>,
     syntax: Arc<Mutex<Option<Syntax>>>,
     analysis: Option<Task<()>>,
     highlights: Vec<Highlight>,
@@ -135,6 +137,7 @@ struct ArtStorm {
     rename_generation: u64,
     quick_fix_generation: u64,
     active_fix: Option<quick_fix::ActiveFix>,
+    recovery: recovery::Recovery,
     message: String,
     show_diagnostics: bool,
     closing: bool,
@@ -180,6 +183,7 @@ impl ArtStorm {
             rename_generation: 0,
             quick_fix_generation: 0,
             active_fix: None,
+            recovery: recovery::Recovery::default(),
             message: String::new(),
             show_diagnostics: false,
             closing: false,
@@ -297,9 +301,7 @@ fn main() {
                 });
                 view.update(cx, |view, cx| {
                     view.focus.focus(window, cx);
-                    if let Some(path) = initial {
-                        view.open_initial(path, window, cx);
-                    }
+                    view.start_recovery(initial, window, cx);
                 });
                 view
             },

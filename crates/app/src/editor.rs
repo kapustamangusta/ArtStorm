@@ -1001,6 +1001,7 @@ impl ArtStorm {
                 self.edit_started
                     .get_or_insert((id, std::time::Instant::now()));
             }
+            self.checkpoint(id, window, cx);
             self.schedule_analysis(id, window, cx);
         }
         self.refresh_find(window, cx);

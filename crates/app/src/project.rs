@@ -425,6 +425,7 @@ impl ArtStorm {
             server_key: None,
             selection_pane: pane,
             saving: false,
+            recovery: None,
             syntax: Arc::new(Mutex::new(None)),
             analysis: None,
             highlights: Vec::new(),
@@ -499,9 +500,13 @@ impl ArtStorm {
         } else if self.active_pane().selected == Some(id) {
             self.finish_input_composition(window, cx);
         }
+        let other_pane = self.other_pane_with_buffer(pane, id);
+        if other_pane.is_none() && !self.remove_checkpoint(id, cx) {
+            return;
+        }
         let editor = self.pane_mut(pane).unwrap();
         editor.remove(id);
-        if let Some(other) = self.other_pane_with_buffer(pane, id) {
+        if let Some(other) = other_pane {
             self.buffer_mut(id).unwrap().keep_selection(other);
         } else if let Some(index) = self.buffers.iter().position(|tab| tab.id == id) {
             let tab = self.buffers.remove(index);
@@ -532,7 +537,7 @@ impl ArtStorm {
             return false;
         }
         if self.buffers.iter().all(|tab| !tab.file.dirty()) {
-            return true;
+            return self.remove_checkpoints(window, cx);
         }
         if !self.closing {
             self.closing = true;
@@ -545,9 +550,12 @@ impl ArtStorm {
             );
             cx.spawn_in(window, async move |view, cx| {
                 let exit = answer.await == Ok(1);
-                let _ = view.update_in(cx, |view, window, _cx| {
+                let _ = view.update_in(cx, |view, window, cx| {
                     view.closing = false;
-                    if exit && view.buffers.iter().all(|tab| !tab.saving) {
+                    if exit
+                        && view.buffers.iter().all(|tab| !tab.saving)
+                        && view.remove_checkpoints(window, cx)
+                    {
                         window.remove_window();
                     }
                 });
@@ -555,6 +563,20 @@ impl ArtStorm {
             .detach();
         }
         false
+    }
+
+    fn remove_checkpoints(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let ids: Vec<_> = self.buffers.iter().map(|tab| tab.id).collect();
+        let mut removed = true;
+        for &id in &ids {
+            removed &= self.remove_checkpoint(id, cx);
+        }
+        if !removed {
+            for id in ids {
+                self.checkpoint(id, window, cx);
+            }
+        }
+        removed
     }
 
     pub fn save_active(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -617,6 +639,7 @@ impl ArtStorm {
                             "Файл сохранён"
                         };
                         view.report(message, cx);
+                        view.checkpoint(id, window, cx);
                         view.refresh_git(window, cx);
                     }
                     Ok(SaveOutcome::Conflict(bytes)) => view.save_conflict(id, bytes, window, cx),
