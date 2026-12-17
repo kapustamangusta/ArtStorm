@@ -30,9 +30,9 @@ pub(crate) enum InputSurface {
 impl InputSurface {
     pub(crate) fn key_context(self) -> &'static str {
         match self {
-            Self::Find(_) => "ArtStorm FindInput",
-            Self::Editor(_) => "ArtStorm EditorInput",
-            Self::Picker => "ArtStorm",
+            Self::Find(_) => "ArtStorm WorkspaceInput FindInput",
+            Self::Editor(_) => "ArtStorm WorkspaceInput EditorInput",
+            Self::Picker => "ArtStorm WorkspaceInput",
         }
     }
 
@@ -215,6 +215,7 @@ pub(crate) enum Command {
     PreviousMatch,
     Format,
     Git,
+    Terminal,
     Index,
     Definition,
     FindReferences,
@@ -338,11 +339,11 @@ macro_rules! commands {
         }
     };
     (@context $context:literal) => { $context };
-    (@context) => { "ArtStorm" };
+    (@context) => { "ArtStorm && WorkspaceInput" };
 }
 
 commands! {
-    CommandPalette => ["ctrl-shift-p"] => Command::CommandPalette,
+    CommandPalette => ["ctrl-shift-p"] in "ArtStorm" => Command::CommandPalette,
     OpenFile => ["ctrl-o"] => Command::OpenFile; "Открыть файл", Global,
     OpenFolder => ["ctrl-shift-o"] => Command::OpenFolder; "Открыть папку", Global,
     Picker => ["ctrl-p"] => Command::Picker; "Найти файл по имени", Project,
@@ -352,6 +353,7 @@ commands! {
     ReplaceInFile => ["ctrl-h"] => Command::ReplaceInFile; "Поиск и замена в текущем файле", File,
     Format => ["ctrl-shift-i"] => Command::Format; "Форматировать файл", Formatting,
     Git => ["ctrl-shift-g"] => Command::Git; "Переключить панель Git", Project,
+    Terminal => ["ctrl-shift-j"] in "ArtStorm" => Command::Terminal; "Переключить встроенный терминал", Project,
     Refresh => ["f5"] => Command::Index; "Обновить дерево файлов и Git", Project,
     Save => ["ctrl-s"] => Command::Save; "Сохранить файл", File,
     CloseTab => ["ctrl-w"] => Command::CloseTab; "Закрыть вкладку", File,
@@ -711,6 +713,7 @@ impl ArtStorm {
             Command::PreviousMatch => self.navigate_find(true, cx),
             Command::Format => self.language_request(lsp::Request::Formatting, window, cx),
             Command::Git => self.toggle_git(window, cx),
+            Command::Terminal => self.toggle_terminal(window, cx),
             Command::Index => {
                 self.refresh_index(window, cx);
                 self.refresh_git(window, cx);
@@ -1739,7 +1742,7 @@ mod tests {
     }
 }
 
-fn code_font() -> &'static str {
+pub(crate) fn code_font() -> &'static str {
     if cfg!(windows) {
         "Consolas"
     } else {

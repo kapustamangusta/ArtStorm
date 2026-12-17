@@ -10,6 +10,7 @@ mod pane;
 mod project;
 mod quick_fix;
 mod refactor;
+mod terminal;
 mod ui;
 
 use std::{
@@ -119,6 +120,7 @@ struct ArtStorm {
     context_menu: Option<menu::ContextMenu>,
     find: Option<FindBar>,
     git: Option<git::GitPanel>,
+    terminal: Option<gpui::Entity<terminal::Terminal>>,
     suggestions: Option<Suggestions>,
     languages: HashMap<ServerKey, LanguageSession>,
     lsp_generation: u64,
@@ -157,6 +159,7 @@ impl ArtStorm {
             context_menu: None,
             find: None,
             git: None,
+            terminal: None,
             suggestions: None,
             languages: HashMap::new(),
             lsp_generation: 0,

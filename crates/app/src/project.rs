@@ -176,8 +176,9 @@ impl ArtStorm {
         .detach();
     }
 
-    fn set_root(&mut self, root: PathBuf, window: &Window, cx: &mut Context<Self>) {
+    fn set_root(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.root.as_ref() != Some(&root) {
+            self.close_terminal(window, cx);
             for pane in &mut self.panes {
                 pane.open_generation += 1;
             }

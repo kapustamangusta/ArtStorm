@@ -437,7 +437,15 @@ impl ArtStorm {
                 ),
                 layouts,
                 self.menu_commands(
-                    &[Git, Diagnostics, Theme, Zoom(1.0), Zoom(-1.0), ResetZoom],
+                    &[
+                        Terminal,
+                        Git,
+                        Diagnostics,
+                        Theme,
+                        Zoom(1.0),
+                        Zoom(-1.0),
+                        ResetZoom,
+                    ],
                     false,
                 ),
             ],

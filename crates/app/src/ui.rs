@@ -77,7 +77,11 @@ impl Render for ArtStorm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Palette::new(self.dark);
         let root = div()
-            .key_context(self.input_surface().key_context())
+            .key_context(if self.terminal_focused(window, cx) {
+                "ArtStorm"
+            } else {
+                self.input_surface().key_context()
+            })
             .track_focus(&self.focus)
             .relative()
             .flex()
@@ -367,7 +371,9 @@ impl ArtStorm {
         } else if self.show_diagnostics {
             main = main.child(self.diagnostics_panel(theme, cx));
         }
-        main
+        main.children(self.terminal.as_ref().map(|terminal| {
+            crate::terminal::Terminal::panel(terminal.clone(), theme, self.font_size, cx)
+        }))
     }
 
     fn editor_pane(&self, pane: &Pane, theme: Palette, cx: &mut Context<Self>) -> Div {
@@ -666,7 +672,7 @@ impl ArtStorm {
                 MouseButton::Right,
                 cx.listener(|view, event: &MouseDownEvent, _, cx| {
                     use editor::Command::*;
-                    let info = view.menu_commands(&[Format, Git, Diagnostics], false);
+                    let info = view.menu_commands(&[Format, Terminal, Git, Diagnostics], false);
                     let mut status = Vec::new();
                     if !view.message.is_empty() {
                         status.push(MenuItem::copy("Копировать сообщение", view.message.clone()));
@@ -690,6 +696,11 @@ impl ArtStorm {
                                     cx,
                                 );
                             }),
+                        ))
+                    })
+                    .when(self.root.is_some(), |bar| {
+                        bar.child(button("terminal", "Терминал", "", theme).on_click(
+                            cx.listener(|view, _, window, cx| view.toggle_terminal(window, cx)),
                         ))
                     })
                     .child(
@@ -1408,7 +1419,12 @@ impl ArtStorm {
     }
 }
 
-fn button(id: &'static str, label: &str, shortcut: &str, theme: Palette) -> Stateful<Div> {
+pub(crate) fn button(
+    id: &'static str,
+    label: &str,
+    shortcut: &str,
+    theme: Palette,
+) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
