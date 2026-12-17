@@ -168,8 +168,8 @@ impl EditorLayout {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Motion {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Motion {
     Left,
     Right,
     Home,
@@ -180,8 +180,8 @@ enum Motion {
     Page(isize),
 }
 
-#[derive(Clone, Copy)]
-enum Command {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Command {
     Move(Motion, bool),
     AddCursor(isize),
     SelectOccurrences(bool),
@@ -217,6 +217,8 @@ enum Command {
     Git,
     Index,
     Definition,
+    FindReferences,
+    RenameSymbol,
     Complete,
     Diagnostics,
     Theme,
@@ -231,6 +233,8 @@ enum CommandScope {
     Syntax,
     LanguageServer,
     Formatting,
+    References,
+    Rename,
     Folding,
     Project,
     Split,
@@ -242,6 +246,8 @@ struct CommandContext {
     language: Option<Language>,
     server: bool,
     formatting: bool,
+    references: bool,
+    rename: bool,
     project: bool,
     split: bool,
 }
@@ -261,6 +267,8 @@ impl PaletteCommand {
             CommandScope::Syntax => context.language.is_some(),
             CommandScope::LanguageServer => context.server,
             CommandScope::Formatting => context.formatting,
+            CommandScope::References => context.references,
+            CommandScope::Rename => context.rename,
             CommandScope::Folding => context.language.is_some_and(Language::folds_braces),
             CommandScope::Project => context.project,
             CommandScope::Split => context.split,
@@ -356,6 +364,8 @@ commands! {
     ToggleFold => ["ctrl-f4"] in "ArtStorm && EditorInput" => Command::ToggleFold; "Свернуть или развернуть блок", Folding,
     Diagnostics => ["ctrl-shift-m"] => Command::Diagnostics; "Диагностика текущего файла", File,
     Definition => ["f12"] => Command::Definition; "Перейти к определению", LanguageServer,
+    FindReferences => ["shift-f12"] in "ArtStorm && EditorInput" => Command::FindReferences; "Найти использования символа", References,
+    RenameSymbol => ["f2"] in "ArtStorm && EditorInput" => Command::RenameSymbol; "Переименовать символ", Rename,
     Completion => ["ctrl-space"] => Command::Complete; "Показать дополнения кода", LanguageServer,
     Theme => ["ctrl-shift-t"] => Command::Theme; "Переключить светлую и тёмную тему", Global,
     ZoomIn => ["ctrl-=", "ctrl-+"] => Command::Zoom(1.0); "Увеличить размер шрифта", Global,
@@ -402,11 +412,14 @@ commands! {
 impl ArtStorm {
     fn command_context(&self) -> CommandContext {
         let tab = self.tab();
+        let capabilities = tab.and_then(|tab| self.language_session(tab)?.capabilities);
         CommandContext {
             file: tab.is_some(),
             language: tab.and_then(|tab| tab.language),
             server: tab.is_some_and(|tab| tab.server_key.is_some()),
             formatting: tab.is_some_and(|tab| self.can_format(tab)),
+            references: capabilities.is_some_and(|capabilities| capabilities.references),
+            rename: capabilities.is_some_and(|capabilities| capabilities.rename),
             project: self.root.is_some(),
             split: self.panes.len() > 1,
         }
@@ -422,6 +435,32 @@ impl ArtStorm {
             .map(PickerResult::Command)
             .collect();
         picker.selected = 0;
+    }
+
+    pub(crate) fn menu_commands(
+        &self,
+        commands: &[Command],
+        text_field: bool,
+    ) -> Vec<crate::menu::MenuItem> {
+        let context = self.command_context();
+        commands
+            .iter()
+            .filter_map(|&command| {
+                let entry = PALETTE_COMMANDS
+                    .iter()
+                    .find(|entry| entry.command == command)?;
+                (text_field || entry.is_available(&context)).then(|| {
+                    crate::menu::MenuItem::new(entry.name, move |view, window, cx| {
+                        if text_field {
+                            view.command(command, window, cx);
+                        } else {
+                            view.run_palette_command(entry, window, cx);
+                        }
+                    })
+                    .shortcut(entry.shortcut())
+                })
+            })
+            .collect()
     }
 
     pub fn run_palette_command(
@@ -442,6 +481,8 @@ impl ArtStorm {
                 | CommandScope::Syntax
                 | CommandScope::LanguageServer
                 | CommandScope::Formatting
+                | CommandScope::References
+                | CommandScope::Rename
                 | CommandScope::Folding
         ) && let Some(find) = &mut self.find
         {
@@ -450,7 +491,33 @@ impl ArtStorm {
         self.command(entry.command, window, cx);
     }
 
-    fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn command(
+        &mut self,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.context_menu.is_some() {
+            match command {
+                Command::Move(Motion::Lines(direction), false) => {
+                    self.move_context_menu_selection(direction, cx);
+                    return;
+                }
+                Command::Enter => {
+                    if let Some(selected) =
+                        self.context_menu.as_ref().and_then(|menu| menu.selected)
+                    {
+                        self.run_context_menu_item(selected, window, cx);
+                    }
+                    return;
+                }
+                Command::Escape | Command::Tab => {
+                    self.dismiss_context_menu(cx);
+                    return;
+                }
+                _ => self.dismiss_context_menu(cx),
+            }
+        }
         let surface = self.input_surface();
         match command {
             Command::Move(Motion::Lines(direction), false)
@@ -654,7 +721,16 @@ impl ArtStorm {
             Command::Complete if matches!(surface, InputSurface::Editor(_)) => {
                 self.language_request(lsp::Request::Completion, window, cx)
             }
-            Command::Definition | Command::Complete => {}
+            Command::FindReferences if matches!(surface, InputSurface::Editor(_)) => {
+                self.language_request(lsp::Request::References, window, cx)
+            }
+            Command::RenameSymbol if matches!(surface, InputSurface::Editor(_)) => {
+                self.start_rename(window, cx);
+            }
+            Command::Definition
+            | Command::Complete
+            | Command::FindReferences
+            | Command::RenameSymbol => {}
             Command::Diagnostics => self.toggle_diagnostics(cx),
             Command::Theme => self.toggle_theme(cx),
             Command::Zoom(amount) => self.zoom(amount, cx),
@@ -915,6 +991,7 @@ impl ArtStorm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let context_click = event.button == MouseButton::Right;
         let current = self.input_surface();
         let shares_input = current == surface
             || matches!((current, surface), (InputSurface::Editor(_), InputSurface::Editor(pane))
@@ -954,6 +1031,21 @@ impl ArtStorm {
         }
         self.focus.focus(window, cx);
         self.finish_input_composition(window, cx);
+        if context_click {
+            self.dragging = false;
+            self.suggestions = None;
+            if let Some(byte) = byte
+                && let Some(document) = self.input()
+                && !document.selections().entries().iter().any(|cursor| {
+                    let range = cursor.selection.range();
+                    !range.is_empty() && (range.start..=range.end).contains(&byte)
+                })
+            {
+                self.pointer_select(byte, false, 1, cx);
+            }
+            self.open_input_menu(surface, event.position, cx);
+            return;
+        }
         if let Some(block) = fold {
             self.dragging = false;
             self.toggle_fold(block, false, cx);
@@ -1126,6 +1218,13 @@ impl ArtStorm {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, event, window, cx| {
+                    view.mouse_down(surface, event, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |view, event, window, cx| {
+                    cx.stop_propagation();
                     view.mouse_down(surface, event, window, cx);
                 }),
             )
@@ -1605,6 +1704,8 @@ mod tests {
             language: Some(Language::Rust),
             server: true,
             formatting: true,
+            references: true,
+            rename: true,
             project: true,
             split: true,
         };
@@ -1614,6 +1715,8 @@ mod tests {
             ("обновить", "F5"),
             ("следующая вкладка", "Ctrl+Tab"),
             ("дополнения", "Ctrl+Space"),
+            ("найти использования", "Shift+F12"),
+            ("переименовать символ", "F2"),
             ("разделить вниз", "Ctrl+Shift+F2"),
             ("объединить области", "Ctrl+Shift+F3"),
         ] {
@@ -1904,6 +2007,7 @@ impl EntityInputHandler for ArtStorm {
         {
             return;
         }
+        self.dismiss_context_menu(cx);
         self.start_input_trace();
         if let Some(document) = self.input_mut() {
             let range = range.map(|range| document.byte_range(range));
@@ -1927,6 +2031,7 @@ impl EntityInputHandler for ArtStorm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_context_menu(cx);
         let text = self.input_text(text);
         if let Some(document) = self.input_mut() {
             let range = range

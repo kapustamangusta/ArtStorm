@@ -223,6 +223,7 @@ impl ArtStorm {
     }
 
     pub fn release_input(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.dismiss_context_menu(cx);
         self.finish_input_composition(window, cx);
         self.picker = None;
         if let Some(find) = &mut self.find {

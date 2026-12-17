@@ -4,9 +4,11 @@ mod editor;
 mod find;
 mod fold;
 mod git;
+mod menu;
 mod multicursor;
 mod pane;
 mod project;
+mod refactor;
 mod ui;
 
 use std::{
@@ -65,6 +67,9 @@ struct Picker {
     mode: PickerMode,
     results: Vec<PickerResult>,
     symbols: Vec<Symbol>,
+    references: Vec<lsp::Reference>,
+    rename: Option<refactor::RenameRequest>,
+    rename_error: Option<String>,
     selected: usize,
     truncated: bool,
     search_token: Arc<()>,
@@ -77,6 +82,8 @@ enum PickerMode {
     Files,
     Symbols,
     Text,
+    References(lsp::Encoding),
+    Rename,
 }
 
 enum PickerResult {
@@ -84,6 +91,7 @@ enum PickerResult {
     File(PathBuf),
     Symbol(Symbol),
     Text(TextMatch),
+    Reference(lsp::Reference, lsp::Encoding),
 }
 
 struct Suggestions {
@@ -107,11 +115,13 @@ struct ArtStorm {
     tree_rows: Vec<TreeRow>,
     expanded: HashSet<PathBuf>,
     picker: Option<Picker>,
+    context_menu: Option<menu::ContextMenu>,
     find: Option<FindBar>,
     git: Option<git::GitPanel>,
     suggestions: Option<Suggestions>,
     languages: HashMap<ServerKey, LanguageSession>,
     lsp_generation: u64,
+    rename_generation: u64,
     message: String,
     show_diagnostics: bool,
     closing: bool,
@@ -141,11 +151,13 @@ impl ArtStorm {
             tree_rows: Vec::new(),
             expanded: HashSet::new(),
             picker: None,
+            context_menu: None,
             find: None,
             git: None,
             suggestions: None,
             languages: HashMap::new(),
             lsp_generation: 0,
+            rename_generation: 0,
             message: String::new(),
             show_diagnostics: false,
             closing: false,
@@ -170,7 +182,11 @@ impl ArtStorm {
     fn input(&self) -> Option<&Document> {
         match self.input_surface() {
             InputSurface::Editor(_) => self.tab().map(|tab| &tab.file.document),
-            InputSurface::Picker => self.picker.as_ref().map(|picker| &picker.query),
+            InputSurface::Picker => self
+                .picker
+                .as_ref()
+                .filter(|picker| picker.rename.is_none())
+                .map(|picker| &picker.query),
             InputSurface::Find(field) => self.find.as_ref().map(|find| &find.field(field).document),
         }
     }
@@ -178,7 +194,11 @@ impl ArtStorm {
     fn input_mut(&mut self) -> Option<&mut Document> {
         match self.input_surface() {
             InputSurface::Editor(_) => self.tab_mut().map(|tab| &mut tab.file.document),
-            InputSurface::Picker => self.picker.as_mut().map(|picker| &mut picker.query),
+            InputSurface::Picker => self
+                .picker
+                .as_mut()
+                .filter(|picker| picker.rename.is_none())
+                .map(|picker| &mut picker.query),
             InputSurface::Find(field) => self
                 .find
                 .as_mut()

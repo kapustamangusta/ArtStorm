@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use editor_core::{Document, Snapshot};
-use lsp_types::{Position, Range as LspRange, TextEdit};
+use lsp_types::{DocumentChanges, OneOf, Position, Range as LspRange, TextEdit, WorkspaceEdit};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -150,11 +150,25 @@ pub struct Location {
     pub position: Position,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
+pub struct Reference {
+    pub path: PathBuf,
+    pub range: LspRange,
+}
+
+pub struct FileEdits {
+    pub path: PathBuf,
+    pub version: Option<i32>,
+    pub edits: Vec<TextEdit>,
+}
+
+#[derive(PartialEq, Eq)]
 pub enum Request {
     Definition,
     Completion,
     Formatting,
+    References,
+    Rename(String),
 }
 
 pub enum Event {
@@ -184,6 +198,17 @@ pub enum Event {
         version: u64,
         edits: Vec<TextEdit>,
     },
+    References {
+        uri: String,
+        version: u64,
+        caret: usize,
+        context: u64,
+        items: Vec<Reference>,
+    },
+    Rename {
+        context: u64,
+        edits: Vec<FileEdits>,
+    },
     RequestError {
         uri: String,
         version: u64,
@@ -198,6 +223,8 @@ pub enum Event {
 pub struct Capabilities {
     pub encoding: Encoding,
     pub formatting: bool,
+    pub references: bool,
+    pub rename: bool,
 }
 
 enum Message {
@@ -363,7 +390,10 @@ fn serve(
                 "workspaceFolders":[{"uri":root,"name":name}],
                 "capabilities":{
                     "general":{"positionEncodings":["utf-8","utf-16","utf-32"]},
-                    "workspace":{"workspaceFolders":true,"configuration":true},
+                    "workspace":{
+                        "workspaceFolders":true,"configuration":true,
+                        "workspaceEdit":{"documentChanges":true,"failureHandling":"textOnlyTransactional"}
+                    },
                     "textDocument":{
                         "completion":{"completionItem":{"snippetSupport":false}},
                         "publishDiagnostics":{"versionSupport":true},
@@ -455,16 +485,19 @@ fn serve(
                         };
                         let sync = &capabilities["textDocumentSync"];
                         incremental = sync.as_u64().or_else(|| sync["change"].as_u64()) == Some(2);
-                        let formatting = capabilities["documentFormattingProvider"]
-                            .as_bool()
-                            .unwrap_or_else(|| {
-                                capabilities["documentFormattingProvider"].is_object()
-                            });
+                        let supports = |name: &str| {
+                            let capability = &capabilities[name];
+                            capability
+                                .as_bool()
+                                .unwrap_or_else(|| capability.is_object())
+                        };
                         notify(input, "initialized", json!({}))?;
                         ready = true;
                         let _ = events.send_blocking(Event::Ready(Capabilities {
                             encoding,
-                            formatting,
+                            formatting: supports("documentFormattingProvider"),
+                            references: supports("referencesProvider"),
+                            rename: supports("renameProvider"),
                         }));
                         for command in waiting.drain(..) {
                             send_command(
@@ -585,7 +618,7 @@ fn send_command(
             pending.retain(|_, query| query.uri != uri);
         }
         Message::Request(query) => {
-            let (method, params) = match query.kind {
+            let (method, params) = match &query.kind {
                 Request::Definition | Request::Completion => (
                     match query.kind {
                         Request::Definition => "textDocument/definition",
@@ -596,6 +629,15 @@ fn send_command(
                 Request::Formatting => (
                     "textDocument/formatting",
                     json!({"textDocument":{"uri":query.uri},"options":{"tabSize":4,"insertSpaces":true}}),
+                ),
+                Request::References => (
+                    "textDocument/references",
+                    json!({"textDocument":{"uri":query.uri},"position":query.position,
+                        "context":{"includeDeclaration":true}}),
+                ),
+                Request::Rename(name) => (
+                    "textDocument/rename",
+                    json!({"textDocument":{"uri":query.uri},"position":query.position,"newName":name}),
                 ),
             };
             write_message(
@@ -725,6 +767,88 @@ fn response(query: Query, value: Value) -> Event {
                 },
             }
         }
+        Request::References => {
+            let mut items = result
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| {
+                    Some(Reference {
+                        path: uri_path(item["uri"].as_str()?)?,
+                        range: serde_json::from_value(item["range"].clone()).ok()?,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let key = |reference: &Reference| (reference.range.start, reference.range.end);
+            items.sort_unstable_by(|a, b| a.path.cmp(&b.path).then_with(|| key(a).cmp(&key(b))));
+            items.dedup_by(|a, b| a.path == b.path && a.range == b.range);
+            Event::References {
+                uri,
+                version,
+                caret,
+                context,
+                items,
+            }
+        }
+        Request::Rename(_) => match workspace_edits(result) {
+            Ok(edits) => Event::Rename { context, edits },
+            Err(error) => Event::RequestError {
+                uri,
+                version,
+                caret,
+                context,
+                kind,
+                message: format!("Переименование: {error:#}"),
+            },
+        },
+    }
+}
+
+fn workspace_edits(result: &Value) -> Result<Vec<FileEdits>> {
+    if result.is_null() {
+        return Ok(Vec::new());
+    }
+    let edit: WorkspaceEdit =
+        serde_json::from_value(result.clone()).context("некорректный ответ языкового сервера")?;
+    if edit
+        .change_annotations
+        .is_some_and(|annotations| !annotations.is_empty())
+    {
+        bail!("правка требует поддержки аннотаций");
+    }
+    let file_edits = |uri: &lsp_types::Uri, version, edits| {
+        Ok(FileEdits {
+            path: uri_path(uri.as_str()).context("правка указывает на недоступный файл")?,
+            version,
+            edits,
+        })
+    };
+    match edit.document_changes {
+        Some(DocumentChanges::Edits(documents)) => documents
+            .into_iter()
+            .map(|document| {
+                let edits = document
+                    .edits
+                    .into_iter()
+                    .map(|edit| match edit {
+                        OneOf::Left(edit) => Ok(edit),
+                        OneOf::Right(_) => bail!("правка требует поддержки аннотаций"),
+                    })
+                    .collect::<Result<_>>()?;
+                file_edits(
+                    &document.text_document.uri,
+                    document.text_document.version,
+                    edits,
+                )
+            })
+            .collect(),
+        Some(DocumentChanges::Operations(_)) => bail!("сервер запросил операцию с файлом"),
+        None => edit
+            .changes
+            .into_iter()
+            .flatten()
+            .map(|(uri, edits)| file_edits(&uri, None, edits))
+            .collect(),
     }
 }
 
@@ -734,6 +858,17 @@ pub fn apply_formatting(
     encoding: Encoding,
     edits: Vec<TextEdit>,
 ) -> Result<bool> {
+    let edits = prepare_text_edits(document, encoding, edits).context("Форматирование")?;
+    let version = document.version();
+    apply_text_edits(document, &edits);
+    Ok(document.version() != version)
+}
+
+pub fn prepare_text_edits(
+    document: &Document,
+    encoding: Encoding,
+    edits: Vec<TextEdit>,
+) -> Result<Vec<(Range<usize>, String)>> {
     let mut edits = edits
         .into_iter()
         .map(|edit| {
@@ -743,7 +878,7 @@ pub fn apply_formatting(
                 || encoding.position(document, start) != edit.range.start
                 || encoding.position(document, end) != edit.range.end
             {
-                bail!("Некорректный диапазон форматирования");
+                bail!("Некорректный диапазон правки");
             }
             Ok((
                 start..end,
@@ -753,9 +888,12 @@ pub fn apply_formatting(
         .collect::<Result<Vec<_>>>()?;
     edits.sort_by_key(|(range, _)| (range.start, range.end));
     if edits.windows(2).any(|pair| pair[0].0.end > pair[1].0.start) {
-        bail!("Пересекающиеся правки форматирования");
+        bail!("Пересекающиеся правки");
     }
-    let version = document.version();
+    Ok(edits)
+}
+
+pub fn apply_text_edits(document: &mut Document, edits: &[(Range<usize>, String)]) {
     document.replace_ranges(
         edits
             .iter()
@@ -763,7 +901,6 @@ pub fn apply_formatting(
             .collect(),
         None,
     );
-    Ok(document.version() != version)
 }
 
 fn location(item: &Value) -> Option<Location> {
@@ -1098,6 +1235,181 @@ mod tests {
         bail!(
             "rust-analyzer results: definition={definition}, completion={completion}, diagnostic={diagnostic}, formatting={formatting}"
         );
+    }
+
+    #[test]
+    #[ignore = "requires rust-analyzer, Pyright and TypeScript Language Server"]
+    fn references_and_rename_cover_unsaved_and_unopened_files() -> Result<()> {
+        use std::{fs, time::Instant};
+
+        for (language, extension, declaration, unsaved_usage, closed_usage) in [
+            (
+                Language::Rust,
+                "rs",
+                "mod usage;\npub fn greeting() {}\n",
+                "fn main() { let _ = \"🦀\"; greeting(); }\n",
+                "pub fn run() { crate::greeting(); }\n",
+            ),
+            (
+                Language::Python,
+                "py",
+                "def greeting():\n    pass\n",
+                "emoji = '🦀'; greeting()\n",
+                "from main import greeting\ngreeting()\n",
+            ),
+            (
+                Language::JavaScript,
+                "js",
+                "export function greeting() {}\n",
+                "'🦀'; greeting();\n",
+                "import { greeting } from './main.js';\ngreeting();\n",
+            ),
+            (
+                Language::TypeScript,
+                "ts",
+                "export function greeting() {}\n",
+                "'🦀'; greeting();\n",
+                "import { greeting } from './main';\ngreeting();\n",
+            ),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path();
+            let source = if language == Language::Rust {
+                fs::write(
+                    root.join("Cargo.toml"),
+                    "[package]\nname='symbol_test'\nversion='0.1.0'\nedition='2024'\n",
+                )?;
+                let src = root.join("src");
+                fs::create_dir(&src)?;
+                src
+            } else {
+                fs::write(
+                    root.join("tsconfig.json"),
+                    r#"{"compilerOptions":{"allowJs":true}}"#,
+                )?;
+                root.to_path_buf()
+            };
+            let main = source.join(format!("main.{extension}"));
+            let usage = source.join(format!("usage.{extension}"));
+            fs::write(&main, declaration)?;
+            fs::write(&usage, closed_usage)?;
+            let uri = file_uri(&main).context("could not encode fixture path")?;
+            let (client, events) = Client::start(root.to_owned(), language.server());
+            let mut document = Document::new(declaration);
+            client.open(uri.clone(), language, document.snapshot());
+            document.replace(document.len()..document.len(), unsaved_usage);
+            client.change(uri.clone(), document.snapshot());
+            document.select(Selection::caret(declaration.find("greeting").unwrap() + 2));
+            let mut encoding = None;
+            let mut references = false;
+            let mut renamed = false;
+            let mut error = None;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut next_request = Instant::now();
+            while Instant::now() < deadline {
+                while let Ok(event) = events.try_recv() {
+                    match event {
+                        Event::Ready(capabilities) => {
+                            assert!(
+                                capabilities.references && capabilities.rename,
+                                "{}",
+                                language.id()
+                            );
+                            encoding = Some(capabilities.encoding);
+                        }
+                        Event::References { items, .. } => {
+                            references |= items.iter().any(|item| paths_match(&item.path, &usage))
+                                && items
+                                    .iter()
+                                    .filter(|item| paths_match(&item.path, &main))
+                                    .count()
+                                    == 2;
+                        }
+                        Event::Rename { edits, .. } if edits.len() == 2 => {
+                            for change in edits {
+                                let text = if paths_match(&change.path, &main) {
+                                    if let Some(version) = change.version {
+                                        assert_eq!(u64::try_from(version)?, document.version());
+                                    }
+                                    format!("{declaration}{unsaved_usage}")
+                                } else {
+                                    assert!(paths_match(&change.path, &usage));
+                                    assert_eq!(change.version, None);
+                                    closed_usage.to_owned()
+                                };
+                                let mut changed = Document::new(&text);
+                                let edits =
+                                    prepare_text_edits(&changed, encoding.unwrap(), change.edits)?;
+                                apply_text_edits(&mut changed, &edits);
+                                assert_eq!(
+                                    changed.snapshot().text(),
+                                    text.replace("greeting", "welcome")
+                                );
+                                changed.undo();
+                                assert_eq!(changed.snapshot().text(), text);
+                            }
+                            renamed = true;
+                        }
+                        Event::RequestError { message, .. } => error = Some(message),
+                        Event::Failed(error) => bail!("{}: {error}", language.id()),
+                        _ => {}
+                    }
+                }
+                if references && renamed {
+                    break;
+                }
+                if let Some(encoding) = encoding
+                    && Instant::now() >= next_request
+                {
+                    if !references {
+                        client.request(uri.clone(), &document, encoding, Request::References, 0);
+                    }
+                    if !renamed {
+                        client.request(
+                            uri.clone(),
+                            &document,
+                            encoding,
+                            Request::Rename("welcome".to_owned()),
+                            0,
+                        );
+                    }
+                    next_request = Instant::now() + Duration::from_millis(750);
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert!(
+                references && renamed,
+                "{}: references={references}, rename={renamed}, error={error:?}",
+                language.id()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_edits_preserve_document_versions_and_reject_file_operations() -> Result<()> {
+        let uri = if cfg!(windows) {
+            "file:///C:/project/src.rs"
+        } else {
+            "file:///project/src.rs"
+        };
+        let change = json!({"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"x"});
+        let versioned = workspace_edits(&json!({"documentChanges":[
+            {"textDocument":{"uri":uri,"version":3},"edits":[change]}
+        ]}))?;
+        assert_eq!(versioned.len(), 1);
+        assert_eq!(versioned[0].version, Some(3));
+        let unversioned = workspace_edits(&json!({"changes":{(uri):[change]}}))?;
+        assert_eq!(unversioned[0].version, None);
+        assert_eq!(unversioned[0].edits, versioned[0].edits);
+        assert!(
+            workspace_edits(&json!({"documentChanges":[
+                {"textDocument":{"uri":uri,"version":3},"edits":[change]},
+                {"kind":"delete","uri":uri}
+            ]}))
+            .is_err()
+        );
+        Ok(())
     }
 
     #[test]

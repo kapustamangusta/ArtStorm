@@ -33,6 +33,7 @@ impl Picker {
 
 pub(crate) enum FileTarget {
     Definition(lsp::Location, lsp::Encoding),
+    Reference(lsp::Reference, lsp::Encoding),
     Match {
         hit: search::TextMatch,
         query: String,
@@ -345,6 +346,13 @@ impl ArtStorm {
             FileTarget::Definition(target, encoding) => {
                 Selection::caret(encoding.byte(doc, target.position))
             }
+            FileTarget::Reference(target, encoding) => {
+                let range = encoding.range(doc, target.range);
+                Selection {
+                    anchor: range.end,
+                    head: range.start,
+                }
+            }
             FileTarget::Match { hit, query } => {
                 let line = hit.line.min(doc.line_count() - 1);
                 let start = doc.line_start(line);
@@ -373,7 +381,7 @@ impl ArtStorm {
         }
     }
 
-    fn add_buffer(
+    pub(crate) fn add_buffer(
         &mut self,
         file: OpenFile,
         language: Option<Language>,
@@ -523,13 +531,22 @@ impl ArtStorm {
     }
 
     pub fn save_active(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.finish_input_composition(window, cx);
-        let Some(tab) = self.tab_mut() else { return };
+        if let Some(id) = self.active_pane().selected {
+            self.save_tab(id, window, cx);
+        }
+    }
+
+    pub(crate) fn save_tab(&mut self, id: u64, window: &Window, cx: &mut Context<Self>) {
+        if self.active_pane().selected == Some(id) {
+            self.finish_input_composition(window, cx);
+        }
+        let Some(tab) = self.buffer_mut(id) else {
+            return;
+        };
         if tab.saving || !tab.file.dirty() {
             return;
         }
         tab.saving = true;
-        let id = tab.id;
         let job = tab.file.save_job();
         self.save(id, job, None, window, cx);
     }
@@ -646,6 +663,15 @@ impl ArtStorm {
             );
             return;
         }
+        self.show_picker(mode, window, cx);
+    }
+
+    pub(crate) fn show_picker(
+        &mut self,
+        mode: PickerMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.finish_input_composition(window, cx);
         if mode != PickerMode::Commands {
             self.close_find(window, cx);
@@ -658,6 +684,9 @@ impl ArtStorm {
             mode,
             results: Vec::new(),
             symbols: Vec::new(),
+            references: Vec::new(),
+            rename: None,
+            rename_error: None,
             selected: 0,
             truncated: false,
             search_token: Arc::new(()),
@@ -719,6 +748,28 @@ impl ArtStorm {
         match picker.mode {
             PickerMode::Commands => return self.search_commands(),
             PickerMode::Symbols => return picker.filter_symbols(),
+            PickerMode::Rename => {
+                picker.rename_error = None;
+                return;
+            }
+            PickerMode::References(encoding) => {
+                let query = picker.query.snapshot().text().to_lowercase();
+                picker.results = picker
+                    .references
+                    .iter()
+                    .filter(|reference| {
+                        reference
+                            .path
+                            .to_string_lossy()
+                            .to_lowercase()
+                            .contains(query.trim())
+                    })
+                    .cloned()
+                    .map(|reference| PickerResult::Reference(reference, encoding))
+                    .collect();
+                picker.selected = 0;
+                return;
+            }
             PickerMode::Files | PickerMode::Text => {}
         }
         let (Some(index), Some(root)) = (&self.index, &self.root) else {
@@ -802,6 +853,10 @@ impl ArtStorm {
         let Some(picker) = &mut self.picker else {
             return;
         };
+        if picker.mode == PickerMode::Rename {
+            self.submit_rename(window, cx);
+            return;
+        }
         if index >= picker.results.len() {
             return;
         }
@@ -813,6 +868,16 @@ impl ArtStorm {
             PickerResult::Symbol(symbol) => {
                 self.close_picker(window, cx);
                 self.jump_to(symbol.byte, window, cx);
+                return;
+            }
+            PickerResult::Reference(reference, encoding) => {
+                self.close_picker(window, cx);
+                self.open_file(
+                    reference.path.clone(),
+                    Some(FileTarget::Reference(reference, encoding)),
+                    window,
+                    cx,
+                );
                 return;
             }
             PickerResult::File(path) => (path, None),
@@ -855,7 +920,12 @@ impl ArtStorm {
             )
     }
 
-    fn open_language_document(&mut self, id: u64, window: &Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_language_document(
+        &mut self,
+        id: u64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.buffer(id) else { return };
         let (Some(key), Some(uri), Some(language)) = (&tab.server_key, &tab.uri, tab.language)
         else {
@@ -964,7 +1034,7 @@ impl ArtStorm {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if kind == lsp::Request::Formatting {
+        if matches!(kind, lsp::Request::Formatting | lsp::Request::References) {
             if self.picker.is_some() {
                 return;
             }
@@ -992,9 +1062,20 @@ impl ArtStorm {
             );
             return;
         }
-        session
-            .client
-            .change(uri.clone(), tab.file.document.snapshot());
+        if kind == lsp::Request::References {
+            if !capabilities.references {
+                self.report(
+                    format!("{} не поддерживает поиск использований", key.server.name()),
+                    cx,
+                );
+                return;
+            }
+            self.sync_language_documents(key, session);
+        } else {
+            session
+                .client
+                .change(uri.clone(), tab.file.document.snapshot());
+        }
         session.client.request(
             uri.clone(),
             &tab.file.document,
@@ -1003,6 +1084,20 @@ impl ArtStorm {
             self.active_pane,
         );
         self.report(format!("Запрос к {}…", key.server.name()), cx);
+    }
+
+    pub(crate) fn sync_language_documents(&self, key: &ServerKey, session: &LanguageSession) {
+        for tab in self
+            .buffers
+            .iter()
+            .filter(|tab| tab.server_key.as_ref() == Some(key))
+        {
+            if let Some(uri) = &tab.uri {
+                session
+                    .client
+                    .change(uri.clone(), tab.file.document.snapshot());
+            }
+        }
     }
 
     fn query_is_current(&self, uri: &str, version: u64, caret: usize, pane: PaneId) -> bool {
@@ -1019,7 +1114,7 @@ impl ArtStorm {
         &mut self,
         key: &ServerKey,
         event: lsp::Event,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let session = self.languages.get_mut(key).unwrap();
@@ -1041,6 +1136,7 @@ impl ArtStorm {
                 {
                     tab.diagnostics.clear();
                 }
+                self.fail_pending_rename(key, None, "Языковой сервер остановлен", cx);
             }
             lsp::Event::Diagnostics {
                 uri,
@@ -1072,6 +1168,33 @@ impl ArtStorm {
                 } else {
                     self.message = "Определение не найдено".to_owned();
                 }
+            }
+            lsp::Event::References {
+                uri,
+                version,
+                caret,
+                context,
+                items,
+            } if self.query_is_current(&uri, version, caret, context) => {
+                if items.is_empty() {
+                    self.report("Использования не найдены", cx);
+                } else {
+                    self.show_picker(PickerMode::References(encoding), window, cx);
+                    self.picker.as_mut().unwrap().references = items;
+                    self.search_picker(window, cx);
+                    self.report("", cx);
+                }
+            }
+            lsp::Event::Rename { context, edits } => {
+                self.receive_rename(key, context, edits, encoding, window, cx);
+            }
+            lsp::Event::RequestError {
+                context,
+                kind: lsp::Request::Rename(_),
+                message,
+                ..
+            } => {
+                self.fail_pending_rename(key, Some(context), &message, cx);
             }
             lsp::Event::Completion {
                 uri,

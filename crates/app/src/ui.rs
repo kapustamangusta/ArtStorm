@@ -2,14 +2,15 @@ use std::path::Path;
 
 use editor_language::{HighlightKind, SymbolKind};
 use gpui::{
-    Context, Div, FontWeight, Hsla, ListHorizontalSizingBehavior, MouseButton, Render, Stateful,
-    Window, div, img, prelude::*, px, rgb, uniform_list,
+    Context, Div, FontWeight, Hsla, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent,
+    Render, Stateful, Window, div, img, prelude::*, px, rgb, uniform_list,
 };
 
 use crate::{
     ArtStorm, PickerMode, PickerResult,
     editor::{self, InputSurface},
     find::{FindBar, FindField},
+    menu::MenuItem,
     pane::{Pane, SplitDirection},
     project::basename,
 };
@@ -28,9 +29,9 @@ pub(crate) struct Palette {
     editor: Hsla,
     toolbar: Hsla,
     sidebar: Hsla,
-    panel: Hsla,
-    border: Hsla,
-    hover: Hsla,
+    pub(crate) panel: Hsla,
+    pub(crate) border: Hsla,
+    pub(crate) hover: Hsla,
     dark: bool,
 }
 
@@ -73,7 +74,7 @@ impl Palette {
 }
 
 impl Render for ArtStorm {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Palette::new(self.dark);
         let root = div()
             .key_context(self.input_surface().key_context())
@@ -107,6 +108,7 @@ impl Render for ArtStorm {
             .when_some(self.picker.as_ref(), |root, _| {
                 root.child(self.quick_panel(theme, cx))
             })
+            .children(self.context_menu_overlay(theme, window, cx))
     }
 }
 
@@ -123,6 +125,12 @@ impl ArtStorm {
             .bg(theme.toolbar)
             .border_b_1()
             .border_color(theme.border)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|view, event: &MouseDownEvent, _, cx| {
+                    view.open_workspace_menu(event.position, cx)
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -131,6 +139,16 @@ impl ArtStorm {
                     .min_w_0()
                     .overflow_hidden()
                     .child(img(self.icon.clone()).size(px(32.)).flex_none())
+                    .child(
+                        button("workspace-menu", "Меню", "", theme).on_click(cx.listener(
+                            |view, event: &gpui::ClickEvent, _, cx| {
+                                view.open_workspace_menu(
+                                    gpui::point(event.position().x, px(48.)),
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
                     .child(div().w(px(1.)).h(px(20.)).bg(theme.border))
                     .child(
                         button("open-folder", "Папка", "Ctrl+Shift+O", theme).on_click(
@@ -216,6 +234,8 @@ impl ArtStorm {
                     };
                     let name = basename(&row.path);
                     let entity = entity.clone();
+                    let menu_entity = entity.clone();
+                    let menu_row = row.clone();
                     Some(
                         div()
                             .id(("tree-row", index))
@@ -238,6 +258,16 @@ impl ArtStorm {
                                     .child(icon),
                             )
                             .child(div().truncate().child(name))
+                            .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                                cx.stop_propagation();
+                                menu_entity.update(cx, |view, cx| {
+                                    view.open_project_menu(
+                                        Some(menu_row.clone()),
+                                        event.position,
+                                        cx,
+                                    );
+                                });
+                            })
                             .on_click(move |_, window, cx| {
                                 entity.update(cx, |view, cx| {
                                     view.tree_click(row.clone(), window, cx)
@@ -263,6 +293,12 @@ impl ArtStorm {
             .bg(theme.sidebar)
             .border_r_1()
             .border_color(theme.border)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|view, event: &MouseDownEvent, _, cx| {
+                    view.open_project_menu(None, event.position, cx)
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -364,6 +400,13 @@ impl ArtStorm {
                     .bg(if active { theme.editor } else { theme.toolbar })
                     .cursor_pointer()
                     .hover(move |style| style.bg(theme.hover))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            view.open_tab_menu(pane_id, id, event.position, cx);
+                        }),
+                    )
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.select_tab(pane_id, id, window, cx);
                     }))
@@ -396,6 +439,13 @@ impl ArtStorm {
             .overflow_x_scroll()
             .bg(theme.toolbar)
             .border_b_1()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    view.focus_pane(pane_id, window, cx);
+                    view.open_workspace_menu(event.position, cx);
+                }),
+            )
             .border_color(
                 if focused && pane.selected.is_none() && self.panes.len() > 1 {
                     theme.accent
@@ -435,6 +485,13 @@ impl ArtStorm {
                         MouseButton::Left,
                         cx.listener(move |view, _, window, cx| {
                             view.focus_pane(pane_id, window, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                            view.focus_pane(pane_id, window, cx);
+                            view.open_workspace_menu(event.position, cx);
                         }),
                     )
                     .child(
@@ -518,6 +575,12 @@ impl ArtStorm {
             .bg(theme.panel)
             .border_b_1()
             .border_color(theme.border)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|view, event: &MouseDownEvent, _, cx| {
+                    view.show_context_menu(event.position, vec![view.find_menu_actions()], cx);
+                }),
+            )
             .child(
                 row()
                     .child(input(FindField::Query, "Найти"))
@@ -599,6 +662,18 @@ impl ArtStorm {
             .border_color(theme.border)
             .text_color(theme.muted)
             .text_size(px(12.))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|view, event: &MouseDownEvent, _, cx| {
+                    use editor::Command::*;
+                    let info = view.menu_commands(&[Format, Git, Diagnostics], false);
+                    let mut status = Vec::new();
+                    if !view.message.is_empty() {
+                        status.push(MenuItem::copy("Копировать сообщение", view.message.clone()));
+                    }
+                    view.show_context_menu(event.position, vec![info, status], cx);
+                }),
+            )
             .child(div().truncate().min_w_0().child(text.to_owned()))
             .child(
                 div()
@@ -640,12 +715,22 @@ impl ArtStorm {
             return div();
         };
         let title = match picker.mode {
-            PickerMode::Commands => "Палитра команд",
-            PickerMode::Files => "Найти файл по имени",
-            PickerMode::Symbols => "Перейти к символу в текущем файле",
-            PickerMode::Text => "Поиск по тексту в проекте",
+            PickerMode::Commands => "Палитра команд".to_owned(),
+            PickerMode::Files => "Найти файл по имени".to_owned(),
+            PickerMode::Symbols => "Перейти к символу в текущем файле".to_owned(),
+            PickerMode::Text => "Поиск по тексту в проекте".to_owned(),
+            PickerMode::References(_) => {
+                format!("Использования символа ({})", picker.references.len())
+            }
+            PickerMode::Rename => "Новое имя символа".to_owned(),
         };
         let fixed_detail = matches!(picker.mode, PickerMode::Commands | PickerMode::Symbols);
+        let project_root = self.root.as_deref().or_else(|| {
+            self.tab()?
+                .server_key
+                .as_ref()
+                .map(|key| key.root.as_path())
+        });
         let start = picker.selected.saturating_sub(4);
         let results =
             picker
@@ -690,6 +775,15 @@ impl ArtStorm {
                             format!("{}:{}", hit.path.display(), hit.line + 1),
                             hit.preview.clone(),
                         ),
+                        PickerResult::Reference(reference, _) => {
+                            let path = project_root
+                                .and_then(|root| reference.path.strip_prefix(root).ok())
+                                .unwrap_or(&reference.path);
+                            (
+                                format!("{}:{}", path.display(), reference.range.start.line + 1),
+                                format!("столбец {}", reference.range.start.character + 1),
+                            )
+                        }
                     };
                     let row = div()
                         .id(("quick-result", index))
@@ -722,7 +816,15 @@ impl ArtStorm {
                         )
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.open_picker_result(index, window, cx)
-                        }));
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                let actions = view.picker_result_menu_actions(index);
+                                view.show_context_menu(event.position, vec![actions], cx);
+                            }),
+                        );
                     row
                 });
         div()
@@ -760,6 +862,16 @@ impl ArtStorm {
                     .shadow_lg()
                     .overflow_hidden()
                     .occlude()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|view, event: &MouseDownEvent, _, cx| {
+                            view.show_context_menu(
+                                event.position,
+                                vec![view.picker_menu_actions()],
+                                cx,
+                            );
+                        }),
+                    )
                     .child(
                         div()
                             .flex()
@@ -770,23 +882,46 @@ impl ArtStorm {
                             .text_color(theme.muted)
                             .child(title)
                             .child(
-                                button("close-quick-picker", "Закрыть", "Esc", theme).on_click(
-                                    cx.listener(|view, _, window, cx| {
-                                        view.close_picker(window, cx);
-                                    }),
-                                ),
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .when(
+                                        picker.mode == PickerMode::Rename
+                                            && picker.rename.is_none(),
+                                        |row| {
+                                            row.child(
+                                                button("apply-rename", "Переименовать", "", theme)
+                                                    .when(picker.query.is_empty(), |button| {
+                                                        button.opacity(0.55)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        |view, _, window, cx| {
+                                                            view.submit_rename(window, cx);
+                                                        },
+                                                    )),
+                                            )
+                                        },
+                                    )
+                                    .child(
+                                        button("close-quick-picker", "Закрыть", "Esc", theme)
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.close_picker(window, cx);
+                                            })),
+                                    ),
                             ),
                     )
-                    .child(
-                        div()
-                            .mx_2()
-                            .h(px(36.))
-                            .rounded_md()
-                            .bg(theme.editor)
-                            .border_1()
-                            .border_color(theme.border)
-                            .child(self.canvas(InputSurface::Picker, cx)),
-                    )
+                    .when(picker.rename.is_none(), |panel| {
+                        panel.child(
+                            div()
+                                .mx_2()
+                                .h(px(36.))
+                                .rounded_md()
+                                .bg(theme.editor)
+                                .border_1()
+                                .border_color(theme.border)
+                                .child(self.canvas(InputSurface::Picker, cx)),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -802,6 +937,17 @@ impl ArtStorm {
                                     } else {
                                         "Нет совпадений"
                                     }
+                                } else if matches!(picker.mode, PickerMode::References(_)) {
+                                    "Нет совпадений"
+                                } else if picker.mode == PickerMode::Rename {
+                                    if picker.rename.is_some() {
+                                        "Переименование…"
+                                    } else {
+                                        picker
+                                            .rename_error
+                                            .as_deref()
+                                            .unwrap_or("Enter — переименовать")
+                                    }
                                 } else if self.index.is_none() {
                                     "Индексация…"
                                 } else if picker.mode == PickerMode::Text && picker.query.is_empty()
@@ -813,7 +959,11 @@ impl ArtStorm {
                                     "Нет совпадений"
                                 };
                                 element.child(
-                                    div().px_3().py_1().text_color(theme.muted).child(message),
+                                    div()
+                                        .px_3()
+                                        .py_1()
+                                        .text_color(theme.muted)
+                                        .child(message.to_owned()),
                                 )
                             })
                             .when(picker.truncated, |element| {
@@ -831,37 +981,58 @@ impl ArtStorm {
 
     fn git_panel(&self, theme: Palette, cx: &mut Context<Self>) -> Div {
         let panel = self.git.as_ref().unwrap();
-        let rows =
-            panel.changes.iter().enumerate().map(|(index, change)| {
-                div()
-                    .id(("git-change", index))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .h(px(27.))
-                    .flex_none()
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(theme.hover))
-                    .when(panel.selected.as_ref() == Some(&change.path), |row| {
-                        row.bg(theme.selection)
-                    })
-                    .child(
-                        div()
-                            .w(px(25.))
-                            .flex_none()
-                            .text_color(theme.warning)
-                            .child(change.status.clone()),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .child(change.path.to_string_lossy().into_owned()),
-                    )
-                    .on_click(cx.listener(move |view, _, window, cx| {
+        let rows = panel.changes.iter().enumerate().map(|(index, change)| {
+            let path = change.path.clone();
+            div()
+                .id(("git-change", index))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .h(px(27.))
+                .flex_none()
+                .cursor_pointer()
+                .hover(move |style| style.bg(theme.hover))
+                .when(panel.selected.as_ref() == Some(&change.path), |row| {
+                    row.bg(theme.selection)
+                })
+                .child(
+                    div()
+                        .w(px(25.))
+                        .flex_none()
+                        .text_color(theme.warning)
+                        .child(change.status.clone()),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .child(change.path.to_string_lossy().into_owned()),
+                )
+                .on_click(
+                    cx.listener(move |view, _, window, cx| {
                         view.select_git_change(index, window, cx)
-                    }))
-            });
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let Some(root) = &view.root else { return };
+                        let file = root.join(&path);
+                        let items = vec![
+                            MenuItem::new(
+                                "Показать изменения файла",
+                                move |view, window, cx| view.select_git_change(index, window, cx),
+                            ),
+                            MenuItem::copy("Копировать путь", file.to_string_lossy().into_owned()),
+                            MenuItem::new("Открыть файл", move |view, window, cx| {
+                                view.open_file(file, None, window, cx)
+                            }),
+                        ];
+                        view.show_context_menu(event.position, vec![items], cx);
+                    }),
+                )
+        });
         let entity = cx.entity();
         let count = panel.diff.as_ref().map_or(0, |diff| diff.lines().count());
         let widest = panel.diff.as_ref().and_then(|diff| {
@@ -919,6 +1090,31 @@ impl ArtStorm {
             .border_t_1()
             .border_color(theme.border)
             .bg(theme.sidebar)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|view, event: &MouseDownEvent, _, cx| {
+                    let mut actions = Vec::new();
+                    if let Some(diff) = view.git.as_ref().and_then(|panel| panel.diff.as_ref()) {
+                        let text = diff
+                            .lines()
+                            .map(|(line, _)| line)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        actions.push(MenuItem::copy("Копировать показанный diff", text));
+                    }
+                    actions.extend([
+                        MenuItem::new("Обновить статус Git", |view, window, cx| {
+                            view.refresh_git(window, cx)
+                        })
+                        .shortcut("F5"),
+                        MenuItem::new("Закрыть панель Git", |view, window, cx| {
+                            view.toggle_git(window, cx)
+                        })
+                        .shortcut("Ctrl+Shift+G"),
+                    ]);
+                    view.show_context_menu(event.position, vec![actions], cx);
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -1029,6 +1225,7 @@ impl ArtStorm {
             .skip(start)
             .take(9)
             .map(|(index, item)| {
+                let label = item.label.clone();
                 div()
                     .id(("suggestion", index))
                     .w_full()
@@ -1044,6 +1241,22 @@ impl ArtStorm {
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.accept_completion(index, window, cx)
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let actions = vec![
+                                MenuItem::new(
+                                    "Вставить дополнение",
+                                    move |view, window, cx| {
+                                        view.accept_completion(index, window, cx)
+                                    },
+                                ),
+                                MenuItem::copy("Копировать название", label.clone()),
+                            ];
+                            view.show_context_menu(event.position, vec![actions], cx);
+                        }),
+                    )
             });
         div()
             .absolute()
@@ -1065,6 +1278,20 @@ impl ArtStorm {
                     .px_3()
                     .py_1()
                     .text_color(theme.muted)
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|view, event: &MouseDownEvent, _, cx| {
+                            let close = MenuItem::new(
+                                "Закрыть дополнения",
+                                |view, _, cx| {
+                                    view.suggestions = None;
+                                    cx.notify();
+                                },
+                            )
+                            .shortcut("Esc");
+                            view.show_context_menu(event.position, vec![vec![close]], cx);
+                        }),
+                    )
                     .child("Дополнение · Enter"),
             )
             .children(items)
@@ -1089,6 +1316,17 @@ impl ArtStorm {
             .bg(theme.sidebar)
             .border_t_1()
             .border_color(theme.border)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|view, event: &MouseDownEvent, _, cx| {
+                    let close =
+                        MenuItem::new("Закрыть диагностику", |view, _, cx| {
+                            view.toggle_diagnostics(cx)
+                        })
+                        .shortcut("Ctrl+Shift+M");
+                    view.show_context_menu(event.position, vec![vec![close]], cx);
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -1112,6 +1350,7 @@ impl ArtStorm {
                     .min_h_0()
                     .overflow_y_scroll()
                     .children(diagnostics.map(|(index, item, byte)| {
+                        let message = item.message.clone();
                         div()
                             .id(("diagnostic", index))
                             .cursor_pointer()
@@ -1138,6 +1377,20 @@ impl ArtStorm {
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.jump_to(byte, window, cx)
                             }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    let actions = vec![
+                                        MenuItem::new(
+                                            "Перейти к строке",
+                                            move |view, window, cx| view.jump_to(byte, window, cx),
+                                        ),
+                                        MenuItem::copy("Копировать сообщение", message.clone()),
+                                    ];
+                                    view.show_context_menu(event.position, vec![actions], cx);
+                                }),
+                            )
                     }))
                     .when(
                         self.tab().is_none_or(|tab| tab.diagnostics.is_empty()),
