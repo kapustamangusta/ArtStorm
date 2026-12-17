@@ -2,19 +2,21 @@ use gpui::{
     ClipboardItem, Context, Pixels, Point, ScrollHandle, Window, anchored, deferred, div,
     prelude::*, px,
 };
+use std::rc::Rc;
 
 use crate::{
     ArtStorm, PickerMode, PickerResult,
     editor::{Command, InputSurface},
     pane::{PaneId, SplitDirection},
     project::TreeRow,
+    quick_fix::{QuickFixRequest, QuickFixTarget},
     ui::Palette,
 };
 
 type MenuAction = Box<dyn FnOnce(&mut ArtStorm, &mut Window, &mut Context<ArtStorm>)>;
 
 pub(crate) struct MenuItem {
-    label: &'static str,
+    label: gpui::SharedString,
     shortcut: String,
     enabled: bool,
     action: MenuAction,
@@ -22,11 +24,11 @@ pub(crate) struct MenuItem {
 
 impl MenuItem {
     pub fn new(
-        label: &'static str,
+        label: impl Into<gpui::SharedString>,
         action: impl FnOnce(&mut ArtStorm, &mut Window, &mut Context<ArtStorm>) + 'static,
     ) -> Self {
         Self {
-            label,
+            label: label.into(),
             shortcut: String::new(),
             enabled: true,
             action: Box::new(action),
@@ -55,6 +57,7 @@ pub(crate) struct ContextMenu {
     items: Vec<(bool, MenuItem)>,
     pub selected: Option<usize>,
     scroll: ScrollHandle,
+    pub(crate) quick_fixes: Option<Rc<QuickFixRequest>>,
 }
 
 impl ArtStorm {
@@ -81,7 +84,41 @@ impl ArtStorm {
             items,
             selected: None,
             scroll: ScrollHandle::new(),
+            quick_fixes: None,
         });
+        cx.notify();
+    }
+
+    pub(crate) fn show_menu_with_quick_fixes(
+        &mut self,
+        position: Point<Pixels>,
+        mut groups: Vec<Vec<MenuItem>>,
+        target: Option<QuickFixTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        let request = target.and_then(|target| self.request_quick_fixes(target));
+        if request.is_some() {
+            groups.insert(
+                0,
+                vec![MenuItem::new("Поиск быстрых исправлений…", |_, _, _| {}).enabled(false)],
+            );
+        }
+        self.show_context_menu(position, groups, cx);
+        if let Some(menu) = &mut self.context_menu {
+            menu.quick_fixes = request;
+        }
+    }
+
+    pub(crate) fn replace_quick_fix_items(&mut self, items: Vec<MenuItem>, cx: &mut Context<Self>) {
+        let menu = self.context_menu.as_mut().unwrap();
+        menu.quick_fixes = None;
+        let count = items.len();
+        menu.items
+            .splice(0..1, items.into_iter().map(|item| (false, item)));
+        if let Some((divider, _)) = menu.items.get_mut(count) {
+            *divider = true;
+        }
+        menu.selected = menu.selected.map(|index| index.saturating_sub(1) + count);
         cx.notify();
     }
 
@@ -162,7 +199,7 @@ impl ArtStorm {
                                 view.run_context_menu_item(index, window, cx);
                             }))
                     })
-                    .child(div().truncate().child(item.label))
+                    .child(div().truncate().child(item.label.clone()))
                     .when(!item.shortcut.is_empty(), |row| {
                         row.child(
                             div()
@@ -218,6 +255,7 @@ impl ArtStorm {
         &mut self,
         surface: InputSurface,
         position: Point<Pixels>,
+        byte: Option<usize>,
         cx: &mut Context<Self>,
     ) {
         use Command::*;
@@ -265,7 +303,11 @@ impl ArtStorm {
             InputSurface::Find(_) => groups.push(self.find_menu_actions()),
             InputSurface::Picker => groups.push(self.picker_menu_actions()),
         }
-        self.show_context_menu(position, groups, cx);
+        let target = match surface {
+            InputSurface::Editor(_) => byte.map(QuickFixTarget::Pointer),
+            _ => None,
+        };
+        self.show_menu_with_quick_fixes(position, groups, target, cx);
     }
 
     pub(crate) fn open_project_menu(

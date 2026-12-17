@@ -1388,7 +1388,12 @@ impl ArtStorm {
                                         ),
                                         MenuItem::copy("Копировать сообщение", message.clone()),
                                     ];
-                                    view.show_context_menu(event.position, vec![actions], cx);
+                                    view.show_menu_with_quick_fixes(
+                                        event.position,
+                                        vec![actions],
+                                        Some(crate::quick_fix::QuickFixTarget::Diagnostic(index)),
+                                        cx,
+                                    );
                                 }),
                             )
                     }))

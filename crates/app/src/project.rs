@@ -191,6 +191,8 @@ impl ArtStorm {
                 self.git = Some(crate::git::GitPanel::default());
             }
             self.languages.clear();
+            self.active_fix = None;
+            self.dismiss_context_menu(cx);
             for tab in &mut self.buffers {
                 tab.diagnostics.clear();
                 tab.use_workspace_root(self.root.as_deref());
@@ -489,6 +491,7 @@ impl ArtStorm {
                     .any(|tab| tab.server_key.as_ref() == Some(&key))
                 {
                     self.languages.remove(&key);
+                    self.fail_quick_fix(&key, None, "Языковой сервер остановлен", cx);
                 }
             }
         }
@@ -1137,6 +1140,7 @@ impl ArtStorm {
                     tab.diagnostics.clear();
                 }
                 self.fail_pending_rename(key, None, "Языковой сервер остановлен", cx);
+                self.fail_quick_fix(key, None, "Языковой сервер остановлен", cx);
             }
             lsp::Event::Diagnostics {
                 uri,
@@ -1188,6 +1192,25 @@ impl ArtStorm {
             lsp::Event::Rename { context, edits } => {
                 self.receive_rename(key, context, edits, encoding, window, cx);
             }
+            lsp::Event::CodeActions { context, items } => {
+                self.receive_quick_fixes(key, context, items, cx);
+            }
+            lsp::Event::ActionResolved { context, action } => {
+                self.apply_quick_fix(context, action, window, cx);
+            }
+            lsp::Event::ActionExecuted { context } => self.finish_quick_fix(context, None, cx),
+            lsp::Event::ApplyActionEdit { context, request } => {
+                self.apply_quick_fix_command_edit(key, context, request, window, cx);
+            }
+            lsp::Event::RequestError {
+                context,
+                kind:
+                    lsp::Request::CodeActions(..)
+                    | lsp::Request::ResolveAction(_)
+                    | lsp::Request::ExecuteAction(_),
+                message,
+                ..
+            } => self.fail_quick_fix(key, Some(context), &message, cx),
             lsp::Event::RequestError {
                 context,
                 kind: lsp::Request::Rename(_),

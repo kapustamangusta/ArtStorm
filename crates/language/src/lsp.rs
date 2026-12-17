@@ -136,6 +136,7 @@ pub struct Diagnostic {
     pub range: LspRange,
     pub message: String,
     pub severity: u64,
+    payload: Value,
 }
 
 pub struct Completion {
@@ -163,12 +164,78 @@ pub struct FileEdits {
 }
 
 #[derive(PartialEq, Eq)]
+pub struct CodeAction {
+    pub title: String,
+    pub disabled: Option<String>,
+    payload: Value,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct ActionCommand(Value);
+
+pub struct ApplyActionEdit {
+    id: Value,
+    pub edits: Vec<FileEdits>,
+}
+
+impl CodeAction {
+    fn parse(payload: Value) -> Option<Self> {
+        Some(Self {
+            title: payload["title"].as_str()?.to_owned(),
+            disabled: payload["disabled"]["reason"].as_str().map(str::to_owned),
+            payload,
+        })
+    }
+
+    pub fn needs_resolution(&self) -> bool {
+        self.payload["edit"].is_null() && self.payload["command"].is_null()
+    }
+
+    pub fn into_application(self) -> Result<(Vec<FileEdits>, Option<ActionCommand>)> {
+        if let Some(reason) = self.disabled {
+            bail!("{reason}");
+        }
+        let payload = if self.payload["command"].is_object() {
+            &self.payload["command"]
+        } else {
+            &self.payload
+        };
+        let command = payload["command"].as_str().map(|name| {
+            let mut params = json!({"command": name});
+            if let Some(arguments) = payload.get("arguments") {
+                params["arguments"] = arguments.clone();
+            }
+            ActionCommand(params)
+        });
+        Ok((workspace_edits(&self.payload["edit"])?, command))
+    }
+}
+
+#[derive(PartialEq, Eq)]
 pub enum Request {
     Definition,
     Completion,
     Formatting,
     References,
     Rename(String),
+    CodeActions(LspRange, Vec<Value>),
+    ResolveAction(CodeAction),
+    ExecuteAction(ActionCommand),
+}
+
+impl Request {
+    pub fn quick_fixes<'a>(
+        range: LspRange,
+        diagnostics: impl IntoIterator<Item = &'a Diagnostic>,
+    ) -> Self {
+        Self::CodeActions(
+            range,
+            diagnostics
+                .into_iter()
+                .map(|item| item.payload.clone())
+                .collect(),
+        )
+    }
 }
 
 pub enum Event {
@@ -209,6 +276,21 @@ pub enum Event {
         context: u64,
         edits: Vec<FileEdits>,
     },
+    CodeActions {
+        context: u64,
+        items: Vec<CodeAction>,
+    },
+    ActionResolved {
+        context: u64,
+        action: CodeAction,
+    },
+    ActionExecuted {
+        context: u64,
+    },
+    ApplyActionEdit {
+        context: u64,
+        request: ApplyActionEdit,
+    },
     RequestError {
         uri: String,
         version: u64,
@@ -225,6 +307,8 @@ pub struct Capabilities {
     pub formatting: bool,
     pub references: bool,
     pub rename: bool,
+    pub code_actions: bool,
+    pub resolve_code_actions: bool,
 }
 
 enum Message {
@@ -233,6 +317,7 @@ enum Message {
     Save(String),
     Close(String),
     Request(Query),
+    ApplyEditResult(Value, Option<String>),
     Incoming(Value),
     ReadError(String),
     Stop,
@@ -297,6 +382,20 @@ impl Client {
             position: encoding.position(document, caret),
             kind,
         }));
+    }
+
+    pub fn finish_action_edit(&self, request_id: ActionEditId, failure: Option<String>) {
+        let _ = self
+            .sender
+            .send(Message::ApplyEditResult(request_id.0, failure));
+    }
+}
+
+pub struct ActionEditId(Value);
+
+impl ApplyActionEdit {
+    pub fn into_parts(self) -> (ActionEditId, Vec<FileEdits>) {
+        (ActionEditId(self.id), self.edits)
     }
 }
 
@@ -391,12 +490,18 @@ fn serve(
                 "capabilities":{
                     "general":{"positionEncodings":["utf-8","utf-16","utf-32"]},
                     "workspace":{
-                        "workspaceFolders":true,"configuration":true,
+                        "workspaceFolders":true,"configuration":true,"applyEdit":true,
                         "workspaceEdit":{"documentChanges":true,"failureHandling":"textOnlyTransactional"}
                     },
                     "textDocument":{
                         "completion":{"completionItem":{"snippetSupport":false}},
                         "publishDiagnostics":{"versionSupport":true},
+                        "codeAction":{
+                            "codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix"]}},
+                            "disabledSupport":true,
+                            "dataSupport":true,
+                            "resolveSupport":{"properties":["edit"]}
+                        },
                         "definition":{"linkSupport":true}
                     }
                 }
@@ -455,6 +560,31 @@ fn serve(
                                 json!(vec![Value::Null; length])
                             }
                             "workspace/workspaceFolders" => json!([{"uri":root,"name":name}]),
+                            "workspace/applyEdit" => {
+                                let action = pending
+                                    .values()
+                                    .find(|query| matches!(query.kind, Request::ExecuteAction(_)));
+                                match action.map(|query| {
+                                    (query.context, workspace_edits(&value["params"]["edit"]))
+                                }) {
+                                    Some((context, Ok(edits))) => {
+                                        let _ = events.send_blocking(Event::ApplyActionEdit {
+                                            context,
+                                            request: ApplyActionEdit {
+                                                id: id.clone(),
+                                                edits,
+                                            },
+                                        });
+                                        continue;
+                                    }
+                                    Some((_, Err(error))) => json!({
+                                        "applied":false, "failureReason":error.to_string()
+                                    }),
+                                    None => json!({
+                                        "applied":false, "failureReason":"No code action is running"
+                                    }),
+                                }
+                            }
                             "window/workDoneProgress/create"
                             | "client/registerCapability"
                             | "client/unregisterCapability" => Value::Null,
@@ -498,6 +628,11 @@ fn serve(
                             formatting: supports("documentFormattingProvider"),
                             references: supports("referencesProvider"),
                             rename: supports("renameProvider"),
+                            code_actions: supports("codeActionProvider"),
+                            resolve_code_actions:
+                                capabilities["codeActionProvider"]["resolveProvider"]
+                                    .as_bool()
+                                    .unwrap_or(false),
                         }));
                         for command in waiting.drain(..) {
                             send_command(
@@ -548,7 +683,7 @@ fn end_position(text: &str, encoding: Encoding) -> Position {
 }
 
 fn send_command(
-    input: &mut ChildStdin,
+    input: &mut impl Write,
     message: Message,
     opened: &mut HashMap<String, OpenDocument>,
     pending: &mut HashMap<u64, Query>,
@@ -615,7 +750,13 @@ fn send_command(
                 json!({"textDocument":{"uri":uri}}),
             )?;
             opened.remove(&uri);
-            pending.retain(|_, query| query.uri != uri);
+            pending.retain(|_, query| {
+                query.uri != uri
+                    || matches!(
+                        query.kind,
+                        Request::ResolveAction(_) | Request::ExecuteAction(_)
+                    )
+            });
         }
         Message::Request(query) => {
             let (method, params) = match &query.kind {
@@ -639,6 +780,13 @@ fn send_command(
                     "textDocument/rename",
                     json!({"textDocument":{"uri":query.uri},"position":query.position,"newName":name}),
                 ),
+                Request::CodeActions(range, diagnostics) => (
+                    "textDocument/codeAction",
+                    json!({"textDocument":{"uri":query.uri},"range":range,
+                        "context":{"diagnostics":diagnostics,"only":["quickfix"],"triggerKind":1}}),
+                ),
+                Request::ResolveAction(action) => ("codeAction/resolve", action.payload.clone()),
+                Request::ExecuteAction(command) => ("workspace/executeCommand", command.0.clone()),
             };
             write_message(
                 input,
@@ -649,6 +797,13 @@ fn send_command(
             )?;
             pending.insert(*next_id, query);
             *next_id += 1;
+        }
+        Message::ApplyEditResult(id, failure) => {
+            let result = match failure {
+                Some(reason) => json!({"applied":false,"failureReason":reason}),
+                None => json!({"applied":true}),
+            };
+            write_message(input, json!({"jsonrpc":"2.0","id":id,"result":result}))?;
         }
         _ => unreachable!(),
     }
@@ -683,6 +838,7 @@ fn diagnostics(params: &Value, opened: &HashMap<String, OpenDocument>) -> Option
                 range: serde_json::from_value(item["range"].clone()).ok()?,
                 message: item["message"].as_str()?.to_owned(),
                 severity: item["severity"].as_u64().unwrap_or(3),
+                payload: item.clone(),
             })
         })
         .collect();
@@ -801,6 +957,27 @@ fn response(query: Query, value: Value) -> Event {
                 message: format!("Переименование: {error:#}"),
             },
         },
+        Request::CodeActions(..) => Event::CodeActions {
+            context,
+            items: result
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| CodeAction::parse(item.clone()))
+                .collect(),
+        },
+        Request::ResolveAction(_) => match CodeAction::parse(result.clone()) {
+            Some(action) => Event::ActionResolved { context, action },
+            None => Event::RequestError {
+                uri,
+                version,
+                caret,
+                context,
+                kind,
+                message: "Некорректный ответ codeAction/resolve".to_owned(),
+            },
+        },
+        Request::ExecuteAction(_) => Event::ActionExecuted { context },
     }
 }
 
@@ -1017,6 +1194,139 @@ mod tests {
         assert_eq!(read_message(&mut input)?, first);
         assert_eq!(read_message(&mut input)?, second);
         Ok(())
+    }
+
+    #[test]
+    fn quick_fix_requests_keep_diagnostic_and_resolution_data() -> Result<()> {
+        let uri = "file:///test.ts";
+        let mut opened = HashMap::from([(
+            uri.to_owned(),
+            OpenDocument {
+                path: None,
+                version: 3,
+                text: None,
+            },
+        )]);
+        let diagnostic = json!({
+            "range":{"start":{"line":0,"character":4},"end":{"line":0,"character":7}},
+            "message":"Unknown name","code":2304,"source":"ts","data":{"key":7}
+        });
+        let Some(Event::Diagnostics { items, .. }) =
+            diagnostics(&json!({"uri":uri,"diagnostics":[diagnostic]}), &opened)
+        else {
+            bail!("Expected diagnostic");
+        };
+        let action = json!({"title":"Add import","kind":"quickfix","data":{"id":42}});
+        let mut pending = HashMap::new();
+        let mut id = 2;
+        let mut output = Vec::new();
+        let query = |kind| {
+            Message::Request(Query {
+                uri: uri.into(),
+                version: 3,
+                caret: 0,
+                context: 8,
+                position: Position::new(0, 0),
+                kind,
+            })
+        };
+        for kind in [
+            Request::quick_fixes(items[0].range, &items),
+            Request::ResolveAction(CodeAction::parse(action.clone()).unwrap()),
+        ] {
+            send_command(
+                &mut output,
+                query(kind),
+                &mut opened,
+                &mut pending,
+                &mut id,
+                Encoding::Utf16,
+                true,
+            )?;
+        }
+        let mut input = output.as_slice();
+        let params = read_message(&mut input)?["params"].clone();
+        assert_eq!(params["range"], diagnostic["range"]);
+        assert_eq!(params["context"]["diagnostics"], json!([diagnostic]));
+        assert_eq!(params["context"]["only"], json!(["quickfix"]));
+        let resolve = read_message(&mut input)?;
+        assert_eq!(resolve["method"], "codeAction/resolve");
+        assert_eq!(resolve["params"], action);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires TypeScript Language Server with TypeScript"]
+    fn typescript_quick_fix_adds_missing_import_to_unsaved_document() -> Result<()> {
+        use std::{fs, time::Instant};
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let main = root.join("main.ts");
+        fs::write(&main, "export {};\n")?;
+        fs::write(
+            root.join("defs.ts"),
+            "export const testGreeting = 'hello';\n",
+        )?;
+        fs::write(root.join("tsconfig.json"), r#"{"include":["*.ts"]}"#)?;
+        let uri = file_uri(&main).context("Could not encode fixture path")?;
+        let mut document = Document::new("export {};\n");
+        let (client, events) = Client::start(root.to_owned(), Server::TypeScript);
+        client.open(uri.clone(), Language::TypeScript, document.snapshot());
+        let unsaved = "export {};\nconst result = '🦀' + testGreeting;\n";
+        document.replace_ranges(vec![(0..document.len(), unsaved)], None);
+        client.change(uri.clone(), document.snapshot());
+        let mut capabilities = None;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            match events.try_recv() {
+                Ok(Event::Ready(value)) => {
+                    assert!(value.code_actions);
+                    capabilities = Some(value);
+                }
+                Ok(Event::Diagnostics { version, items, .. }) if version == document.version() => {
+                    if let Some(item) = items.iter().find(|item| item.payload["code"] == 2304) {
+                        client.request(
+                            uri.clone(),
+                            &document,
+                            capabilities.unwrap().encoding,
+                            Request::quick_fixes(item.range, [item]),
+                            1,
+                        );
+                    }
+                }
+                Ok(Event::CodeActions { context: 1, items }) => {
+                    let encoding = capabilities.unwrap().encoding;
+                    for action in items.into_iter().filter(|action| action.disabled.is_none()) {
+                        let (edits, _) = action.into_application()?;
+                        let Some(edit) = edits
+                            .into_iter()
+                            .find(|edit| paths_match(&edit.path, &main))
+                        else {
+                            continue;
+                        };
+                        let prepared = prepare_text_edits(&document, encoding, edit.edits)?;
+                        apply_text_edits(&mut document, &prepared);
+                        let text = document.snapshot().text();
+                        assert!(text.contains("import") && text.contains("./defs"), "{text}");
+                        assert!(text.contains("const result = '🦀' + testGreeting;"));
+                        document.undo();
+                        assert_eq!(document.snapshot().text(), unsaved);
+                        assert_eq!(fs::read_to_string(main)?, "export {};\n");
+                        return Ok(());
+                    }
+                    bail!("TypeScript returned no import edit");
+                }
+                Ok(Event::Failed(message) | Event::RequestError { message, .. }) => {
+                    bail!("{message}")
+                }
+                Err(async_channel::TryRecvError::Closed) => {
+                    bail!("TypeScript Language Server stopped")
+                }
+                _ => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        bail!("Timed out waiting for a TypeScript import fix")
     }
 
     #[cfg(windows)]

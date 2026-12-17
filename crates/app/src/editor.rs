@@ -1043,7 +1043,7 @@ impl ArtStorm {
             {
                 self.pointer_select(byte, false, 1, cx);
             }
-            self.open_input_menu(surface, event.position, cx);
+            self.open_input_menu(surface, event.position, byte, cx);
             return;
         }
         if let Some(block) = fold {

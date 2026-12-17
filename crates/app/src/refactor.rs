@@ -12,11 +12,50 @@ use crate::{ArtStorm, PickerMode, ServerKey, editor::Viewport, pane::TabView};
 
 pub(crate) struct RenameRequest {
     id: u64,
-    key: ServerKey,
+    workspace: WorkspaceRequest,
+}
+
+#[derive(Clone)]
+pub(crate) struct WorkspaceRequest {
+    pub key: ServerKey,
     open: HashMap<PathBuf, (u64, u64)>,
 }
 
-struct RenameTarget {
+impl WorkspaceRequest {
+    pub fn new(view: &ArtStorm, key: &ServerKey) -> Self {
+        Self {
+            key: key.clone(),
+            open: view
+                .buffers
+                .iter()
+                .map(|tab| (tab.file.path.clone(), (tab.id, tab.file.document.version())))
+                .collect(),
+        }
+    }
+
+    pub fn load(
+        &self,
+        edits: Vec<lsp::FileEdits>,
+        cx: &Context<ArtStorm>,
+    ) -> gpui::Task<Result<Vec<WorkspaceTarget>>> {
+        let opened = self.open.keys().cloned().collect();
+        let root = self.key.root.clone();
+        cx.background_executor()
+            .spawn(async move { load_targets(&root, &opened, edits) })
+    }
+
+    pub fn after_edits(&self, view: &ArtStorm, changed: &[u64]) -> Self {
+        let mut next = self.clone();
+        for id in changed {
+            let tab = view.buffer(*id).unwrap();
+            next.open
+                .insert(tab.file.path.clone(), (*id, tab.file.document.version()));
+        }
+        next
+    }
+}
+
+pub(crate) struct WorkspaceTarget {
     change: lsp::FileEdits,
     file: Option<OpenFile>,
 }
@@ -25,7 +64,7 @@ fn load_targets(
     root: &Path,
     opened: &HashSet<PathBuf>,
     edits: Vec<lsp::FileEdits>,
-) -> Result<Vec<RenameTarget>> {
+) -> Result<Vec<WorkspaceTarget>> {
     let mut paths = HashSet::new();
     edits
         .into_iter()
@@ -53,7 +92,7 @@ fn load_targets(
                 );
                 Some(file)
             };
-            Ok(RenameTarget { change, file })
+            Ok(WorkspaceTarget { change, file })
         })
         .collect()
 }
@@ -105,12 +144,7 @@ impl ArtStorm {
         };
         let request = RenameRequest {
             id,
-            key: key.clone(),
-            open: self
-                .buffers
-                .iter()
-                .map(|tab| (tab.file.path.clone(), (tab.id, tab.file.document.version())))
-                .collect(),
+            workspace: WorkspaceRequest::new(self, key),
         };
         self.sync_language_documents(key, session);
         session.client.request(
@@ -134,10 +168,9 @@ impl ArtStorm {
         cx: &mut Context<Self>,
     ) {
         if let Some(picker) = &mut self.picker
-            && picker
-                .rename
-                .as_ref()
-                .is_some_and(|request| &request.key == key && id.is_none_or(|id| request.id == id))
+            && picker.rename.as_ref().is_some_and(|request| {
+                &request.workspace.key == key && id.is_none_or(|id| request.id == id)
+            })
         {
             picker.rename = None;
             self.rename_error(message.to_owned(), cx);
@@ -162,15 +195,11 @@ impl ArtStorm {
             .picker
             .as_ref()
             .and_then(|picker| picker.rename.as_ref())
-            .filter(|request| request.id == id && &request.key == key)
+            .filter(|request| request.id == id && &request.workspace.key == key)
         else {
             return;
         };
-        let opened = request.open.keys().cloned().collect();
-        let root = key.root.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { load_targets(&root, &opened, edits) });
+        let task = request.workspace.load(edits, cx);
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
             let _ = view.update_in(cx, |view, window, cx| {
@@ -183,13 +212,13 @@ impl ArtStorm {
                 }) else {
                     return;
                 };
-                match result.and_then(|targets| view.apply_rename(request, targets, encoding, window, cx)) {
-                    Ok(count) => {
+                match result.and_then(|targets| view.apply_workspace_edits(&request.workspace, targets, encoding, window, cx)) {
+                    Ok(changed) => {
                         view.close_picker(window, cx);
-                        view.report(if count == 0 {
+                        view.report(if changed.is_empty() {
                             "Нет правок для переименования".to_owned()
                         } else {
-                            format!("Переименование затронуло файлов: {count}. Сохраните изменённые вкладки.")
+                            format!("Переименование затронуло файлов: {}. Сохраните изменённые вкладки.", changed.len())
                         }, cx);
                     }
                     Err(error) => view.rename_error(format!("Переименование: {error:#}"), cx),
@@ -198,16 +227,16 @@ impl ArtStorm {
         }).detach();
     }
 
-    fn apply_rename(
+    pub(crate) fn apply_workspace_edits(
         &mut self,
-        request: RenameRequest,
-        targets: Vec<RenameTarget>,
+        request: &WorkspaceRequest,
+        targets: Vec<WorkspaceTarget>,
         encoding: lsp::Encoding,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> Result<usize> {
+    ) -> Result<Vec<u64>> {
         let mut prepared = Vec::with_capacity(targets.len());
-        for RenameTarget { change, file } in targets {
+        for WorkspaceTarget { change, file } in targets {
             let path = &change.path;
             let tab = self.buffers.iter().find(|tab| &tab.file.path == path);
             let document = match (tab, request.open.get(path), file.as_ref()) {
@@ -231,7 +260,7 @@ impl ArtStorm {
         }
 
         let pane = self.active_pane;
-        let mut changed = 0;
+        let mut changed = Vec::new();
         for (id, file, edits) in prepared {
             let id = if let Some(id) = id {
                 let tab = self.buffer_mut(id).unwrap();
@@ -259,11 +288,13 @@ impl ArtStorm {
                 self.open_language_document(id, window, cx);
                 id
             };
-            changed += 1;
+            changed.push(id);
             self.schedule_analysis(id, window, cx);
         }
-        self.selection_changed(cx);
-        self.refresh_find(window, cx);
+        if !changed.is_empty() {
+            self.selection_changed(cx);
+            self.refresh_find(window, cx);
+        }
         Ok(changed)
     }
 }

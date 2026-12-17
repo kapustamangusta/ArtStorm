@@ -8,6 +8,7 @@ mod menu;
 mod multicursor;
 mod pane;
 mod project;
+mod quick_fix;
 mod refactor;
 mod ui;
 
@@ -122,6 +123,8 @@ struct ArtStorm {
     languages: HashMap<ServerKey, LanguageSession>,
     lsp_generation: u64,
     rename_generation: u64,
+    quick_fix_generation: u64,
+    active_fix: Option<quick_fix::ActiveFix>,
     message: String,
     show_diagnostics: bool,
     closing: bool,
@@ -158,6 +161,8 @@ impl ArtStorm {
             languages: HashMap::new(),
             lsp_generation: 0,
             rename_generation: 0,
+            quick_fix_generation: 0,
+            active_fix: None,
             message: String::new(),
             show_diagnostics: false,
             closing: false,
