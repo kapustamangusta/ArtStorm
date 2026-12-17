@@ -3,12 +3,12 @@ use std::path::Path;
 use editor_language::{HighlightKind, SymbolKind};
 use gpui::{
     Context, Div, FontWeight, Hsla, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent,
-    Render, Stateful, Window, div, img, prelude::*, px, rgb, uniform_list,
+    PromptLevel, Render, Stateful, Window, div, img, prelude::*, px, rgb, uniform_list,
 };
 
 use crate::{
     ArtStorm, PickerMode, PickerResult,
-    editor::{self, InputSurface},
+    editor::{self, Command, InputSurface},
     find::{FindBar, FindField},
     menu::MenuItem,
     pane::{Pane, SplitDirection},
@@ -155,17 +155,37 @@ impl ArtStorm {
                     )
                     .child(div().w(px(1.)).h(px(20.)).bg(theme.border))
                     .child(
-                        button("open-folder", "Папка", "Ctrl+Shift+O", theme).on_click(
+                        button(
+                            "open-folder",
+                            "Папка",
+                            &self.shortcut(Command::OpenFolder),
+                            theme,
+                        )
+                        .on_click(
                             cx.listener(|view, _, window, cx| view.choose_path(true, window, cx)),
                         ),
                     )
-                    .child(button("open-file", "Файл", "Ctrl+O", theme).on_click(
-                        cx.listener(|view, _, window, cx| view.choose_path(false, window, cx)),
-                    ))
                     .child(
-                        button("quick-open", "Найти файл", "Ctrl+P", theme).on_click(cx.listener(
-                            |view, _, window, cx| view.open_picker(PickerMode::Files, window, cx),
-                        )),
+                        button(
+                            "open-file",
+                            "Файл",
+                            &self.shortcut(Command::OpenFile),
+                            theme,
+                        )
+                        .on_click(
+                            cx.listener(|view, _, window, cx| view.choose_path(false, window, cx)),
+                        ),
+                    )
+                    .child(
+                        button(
+                            "quick-open",
+                            "Найти файл",
+                            &self.shortcut(Command::Picker),
+                            theme,
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.open_picker(PickerMode::Files, window, cx)
+                        })),
                     )
                     .child(
                         button("search-text", "Поиск по тексту", "", theme).on_click(cx.listener(
@@ -173,7 +193,7 @@ impl ArtStorm {
                         )),
                     )
                     .child(
-                        button("save", "Сохранить", "Ctrl+S", theme).on_click(
+                        button("save", "Сохранить", &self.shortcut(Command::Save), theme).on_click(
                             cx.listener(|view, _, window, cx| view.save_active(window, cx)),
                         ),
                     ),
@@ -518,19 +538,32 @@ impl ArtStorm {
                                     }),
                             )
                             .child(
-                                button("welcome-folder", "Открыть папку", "Ctrl+Shift+O", theme)
-                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                button(
+                                    "welcome-folder",
+                                    "Открыть папку",
+                                    &self.shortcut(Command::OpenFolder),
+                                    theme,
+                                )
+                                .on_click(cx.listener(
+                                    move |view, _, window, cx| {
                                         view.focus_pane(pane_id, window, cx);
                                         view.choose_path(true, window, cx);
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
-                                button("welcome-file", "Открыть файл", "Ctrl+O", theme).on_click(
-                                    cx.listener(move |view, _, window, cx| {
+                                button(
+                                    "welcome-file",
+                                    "Открыть файл",
+                                    &self.shortcut(Command::OpenFile),
+                                    theme,
+                                )
+                                .on_click(cx.listener(
+                                    move |view, _, window, cx| {
                                         view.focus_pane(pane_id, window, cx);
                                         view.choose_path(false, window, cx);
-                                    }),
-                                ),
+                                    },
+                                )),
                             ),
                     ),
             );
@@ -687,14 +720,36 @@ impl ArtStorm {
                     .items_center()
                     .gap_3()
                     .flex_none()
+                    .when(
+                        self.project_settings_error.is_some() || self.keymap_error.is_some(),
+                        |bar| {
+                            bar.child(
+                                button("settings-error", "Ошибка настроек", "", theme)
+                                    .text_color(theme.error)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        let details = [
+                                            view.project_settings_error.as_deref(),
+                                            view.keymap_error.as_deref(),
+                                        ]
+                                        .into_iter()
+                                        .flatten()
+                                        .collect::<Vec<_>>()
+                                        .join("\n\n");
+                                        let _ = window.prompt(
+                                            PromptLevel::Warning,
+                                            "Ошибка настроек",
+                                            Some(&details),
+                                            &["Закрыть"],
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        },
+                    )
                     .when(self.tab().is_some_and(|tab| self.can_format(tab)), |bar| {
                         bar.child(button("format", "Форматировать", "", theme).on_click(
                             cx.listener(|view, _, window, cx| {
-                                view.language_request(
-                                    editor_language::lsp::Request::Formatting,
-                                    window,
-                                    cx,
-                                );
+                                view.request_formatting(window, cx);
                             }),
                         ))
                     })
@@ -752,7 +807,9 @@ impl ArtStorm {
                 .take(9)
                 .map(|(index, result)| {
                     let (name, detail) = match result {
-                        PickerResult::Command(entry) => (entry.name.to_owned(), entry.shortcut()),
+                        PickerResult::Command(entry) => {
+                            (entry.name.to_owned(), entry.shortcut(&self.keymap))
+                        }
                         PickerResult::File(path) => (
                             basename(path),
                             path.parent()
@@ -1117,11 +1174,11 @@ impl ArtStorm {
                         MenuItem::new("Обновить статус Git", |view, window, cx| {
                             view.refresh_git(window, cx)
                         })
-                        .shortcut("F5"),
+                        .shortcut(view.shortcut(Command::Index)),
                         MenuItem::new("Закрыть панель Git", |view, window, cx| {
                             view.toggle_git(window, cx)
                         })
-                        .shortcut("Ctrl+Shift+G"),
+                        .shortcut(view.shortcut(Command::Git)),
                     ]);
                     view.show_context_menu(event.position, vec![actions], cx);
                 }),
@@ -1145,9 +1202,13 @@ impl ArtStorm {
                             .child(note),
                     )
                     .child(
-                        button("refresh-git", "Обновить", "F5", theme).on_click(
-                            cx.listener(|view, _, window, cx| view.refresh_git(window, cx)),
-                        ),
+                        button(
+                            "refresh-git",
+                            "Обновить",
+                            &self.shortcut(Command::Index),
+                            theme,
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| view.refresh_git(window, cx))),
                     )
                     .child(
                         button("close-git", "×", "", theme).on_click(
@@ -1334,7 +1395,7 @@ impl ArtStorm {
                         MenuItem::new("Закрыть диагностику", |view, _, cx| {
                             view.toggle_diagnostics(cx)
                         })
-                        .shortcut("Ctrl+Shift+M");
+                        .shortcut(view.shortcut(Command::Diagnostics));
                     view.show_context_menu(event.position, vec![vec![close]], cx);
                 }),
             )

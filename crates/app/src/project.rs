@@ -13,7 +13,7 @@ use gpui::{Context, PathPromptOptions, PromptLevel, Window};
 
 use crate::{
     ArtStorm, Buffer, LanguageSession, Picker, PickerMode, PickerResult, ServerKey, Suggestions,
-    pane::PaneId,
+    pane::PaneId, settings::ProjectSettings,
 };
 
 impl Picker {
@@ -131,16 +131,30 @@ impl ArtStorm {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(editor) = self.pane_mut(pane) else {
+            return;
+        };
+        editor.open_generation += 1;
+        let generation = editor.open_generation;
         let task = cx.background_executor().spawn(async move {
             let path = dunce_path(&path)?;
-            Ok::<_, std::io::Error>((path.is_dir(), path))
+            let settings = path.is_dir().then(|| ProjectSettings::load(&path));
+            Ok::<_, std::io::Error>((path, settings))
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
-            let _ = view.update_in(cx, |view, window, cx| match result {
-                Ok((true, path)) => view.set_root(path, window, cx),
-                Ok((false, path)) => view.open_file_in(pane, path, None, window, cx),
-                Err(error) => view.report(format!("Не удалось открыть путь: {error}"), cx),
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view
+                    .pane(pane)
+                    .is_none_or(|pane| pane.open_generation != generation)
+                {
+                    return;
+                }
+                match result {
+                    Ok((path, Some(settings))) => view.set_root(path, settings, window, cx),
+                    Ok((path, None)) => view.open_file_in(pane, path, None, window, cx),
+                    Err(error) => view.report(format!("Не удалось открыть путь: {error}"), cx),
+                }
             });
         })
         .detach();
@@ -176,8 +190,15 @@ impl ArtStorm {
         .detach();
     }
 
-    fn set_root(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_root(
+        &mut self,
+        root: PathBuf,
+        settings: anyhow::Result<ProjectSettings>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.root.as_ref() != Some(&root) {
+            self.project_settings = ProjectSettings::default();
             self.close_terminal(window, cx);
             for pane in &mut self.panes {
                 pane.open_generation += 1;
@@ -204,6 +225,8 @@ impl ArtStorm {
             }
             self.refresh_git(window, cx);
         }
+        self.project_settings_generation += 1;
+        self.update_project_settings(settings);
         self.refresh_index(window, cx);
     }
 
@@ -276,7 +299,7 @@ impl ArtStorm {
         self.open_file_in(self.active_pane, path, target, window, cx);
     }
 
-    fn open_file_in(
+    pub(crate) fn open_file_in(
         &mut self,
         pane: PaneId,
         path: PathBuf,
@@ -1032,13 +1055,26 @@ impl ArtStorm {
         }));
     }
 
+    pub(crate) fn request_formatting(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tab() else { return };
+        let settings = self.settings_for(tab);
+        self.language_request(
+            lsp::Request::Formatting(lsp::FormattingOptions {
+                tab_width: settings.tab_width,
+                insert_spaces: settings.format_with_spaces(),
+            }),
+            window,
+            cx,
+        );
+    }
+
     pub fn language_request(
         &mut self,
         kind: lsp::Request,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(kind, lsp::Request::Formatting | lsp::Request::References) {
+        if matches!(kind, lsp::Request::Formatting(_) | lsp::Request::References) {
             if self.picker.is_some() {
                 return;
             }
@@ -1059,7 +1095,7 @@ impl ArtStorm {
             self.report(session.status.clone(), cx);
             return;
         };
-        if kind == lsp::Request::Formatting && !capabilities.formatting {
+        if matches!(kind, lsp::Request::Formatting(_)) && !capabilities.formatting {
             self.report(
                 format!("{} не поддерживает форматирование", key.server.name()),
                 cx,
@@ -1261,7 +1297,7 @@ impl ArtStorm {
                 context,
                 kind,
                 message,
-            } if if kind == lsp::Request::Formatting {
+            } if if matches!(kind, lsp::Request::Formatting(_)) {
                 self.formatting_is_current(&uri, version)
             } else {
                 self.query_is_current(&uri, version, caret, context)

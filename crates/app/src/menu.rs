@@ -320,7 +320,15 @@ impl ArtStorm {
         let project_commands = if row.is_some() {
             &[Picker, FindText, Index, Git][..]
         } else {
-            &[OpenFolder, OpenFile, Picker, FindText, Index, Git][..]
+            &[
+                OpenFolder,
+                OpenFile,
+                Picker,
+                FindText,
+                Index,
+                Git,
+                ProjectSettings,
+            ][..]
         };
         let mut item_group = Vec::new();
         if let Some(row) = row
@@ -363,12 +371,12 @@ impl ArtStorm {
             MenuItem::new("Сохранить файл", move |view, window, cx| {
                 view.save_tab(id, window, cx)
             })
-            .shortcut("Ctrl+S")
+            .shortcut(self.shortcut(Command::Save))
             .enabled(tab.file.dirty() && !tab.saving),
             MenuItem::new("Закрыть вкладку", move |view, window, cx| {
                 view.close_tab(pane, id, window, cx)
             })
-            .shortcut("Ctrl+W"),
+            .shortcut(self.shortcut(Command::CloseTab)),
             MenuItem::copy(
                 "Копировать путь",
                 tab.file.path.to_string_lossy().into_owned(),
@@ -386,24 +394,16 @@ impl ArtStorm {
         }
         let layouts = if self.panes.len() == 1 {
             [
-                (
-                    SplitDirection::Right,
-                    "Разделить редактор вправо",
-                    "Ctrl+F2",
-                ),
-                (
-                    SplitDirection::Down,
-                    "Разделить редактор вниз",
-                    "Ctrl+Shift+F2",
-                ),
+                (SplitDirection::Right, "Разделить редактор вправо"),
+                (SplitDirection::Down, "Разделить редактор вниз"),
             ]
             .into_iter()
-            .map(|(direction, label, shortcut)| {
+            .map(|(direction, label)| {
                 MenuItem::new(label, move |view, window, cx| {
                     view.select_tab(pane, id, window, cx);
                     view.split(direction, window, cx);
                 })
-                .shortcut(shortcut)
+                .shortcut(self.shortcut(Command::Split(direction)))
             })
             .collect()
         } else {
@@ -429,13 +429,14 @@ impl ArtStorm {
                     MenuItem::new("Палитра команд", |view, window, cx| {
                         view.open_picker(PickerMode::Commands, window, cx)
                     })
-                    .shortcut("Ctrl+Shift+P"),
+                    .shortcut(self.shortcut(CommandPalette)),
                 ],
                 self.menu_commands(
                     &[OpenFolder, OpenFile, Picker, FindText, Save, Index],
                     false,
                 ),
                 layouts,
+                self.menu_commands(&[ProjectSettings, KeymapSettings, ReloadSettings], false),
                 self.menu_commands(
                     &[
                         Terminal,

@@ -216,6 +216,8 @@ dependencies = [
  "image",
  "libc",
  "portable-pty",
+ "serde",
+ "serde_json",
  "tempfile",
  "unicode-segmentation",
  "vt100",

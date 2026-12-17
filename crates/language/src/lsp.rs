@@ -211,11 +211,26 @@ impl CodeAction {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FormattingOptions {
+    pub tab_width: usize,
+    pub insert_spaces: bool,
+}
+
+impl Default for FormattingOptions {
+    fn default() -> Self {
+        Self {
+            tab_width: 4,
+            insert_spaces: true,
+        }
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub enum Request {
     Definition,
     Completion,
-    Formatting,
+    Formatting(FormattingOptions),
     References,
     Rename(String),
     CodeActions(LspRange, Vec<Value>),
@@ -767,9 +782,15 @@ fn send_command(
                     },
                     json!({"textDocument":{"uri":query.uri},"position":query.position}),
                 ),
-                Request::Formatting => (
+                Request::Formatting(options) => (
                     "textDocument/formatting",
-                    json!({"textDocument":{"uri":query.uri},"options":{"tabSize":4,"insertSpaces":true}}),
+                    json!({
+                        "textDocument": {"uri": query.uri},
+                        "options": {
+                            "tabSize": options.tab_width,
+                            "insertSpaces": options.insert_spaces,
+                        },
+                    }),
                 ),
                 Request::References => (
                     "textDocument/references",
@@ -901,7 +922,7 @@ fn response(query: Query, value: Value) -> Event {
                 items,
             }
         }
-        Request::Formatting => {
+        Request::Formatting(_) => {
             let edits = if result.is_null() {
                 Ok(Vec::new())
             } else {
@@ -1442,7 +1463,13 @@ mod tests {
                         client.request(uri.clone(), &document, encoding, Request::Completion, 0);
                     }
                     if !formatting && capabilities.formatting {
-                        client.request(uri.clone(), &document, encoding, Request::Formatting, 0);
+                        client.request(
+                            uri.clone(),
+                            &document,
+                            encoding,
+                            Request::Formatting(FormattingOptions::default()),
+                            0,
+                        );
                     }
                     next_request = Instant::now() + Duration::from_millis(750);
                 }
@@ -1536,7 +1563,13 @@ mod tests {
                     client.request(uri.clone(), &document, encoding, Request::Completion, 0);
                 }
                 if !formatting {
-                    client.request(uri.clone(), &document, encoding, Request::Formatting, 0);
+                    client.request(
+                        uri.clone(),
+                        &document,
+                        encoding,
+                        Request::Formatting(FormattingOptions::default()),
+                        0,
+                    );
                 }
                 next_request = Instant::now() + Duration::from_secs(1);
             }

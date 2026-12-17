@@ -10,6 +10,7 @@ mod pane;
 mod project;
 mod quick_fix;
 mod refactor;
+mod settings;
 mod terminal;
 mod ui;
 
@@ -31,6 +32,7 @@ use editor::{EditorLayout, InputSurface, PaletteCommand};
 use find::FindBar;
 use pane::{Pane, PaneId, SplitDirection};
 use project::{Folder, TreeRow};
+use settings::{Keymap, ProjectSettings};
 
 const APP_ICON: &[u8] = include_bytes!("../../../assets/artstorm-256.png");
 
@@ -111,6 +113,12 @@ struct ArtStorm {
     split_direction: SplitDirection,
     next_tab_id: u64,
     root: Option<PathBuf>,
+    project_settings: ProjectSettings,
+    project_settings_generation: u64,
+    project_settings_error: Option<String>,
+    keymap: Keymap,
+    keymap_error: Option<String>,
+    settings_reload: Option<Task<()>>,
     index: Option<Arc<FileIndex>>,
     root_generation: u64,
     tree: Folder,
@@ -139,7 +147,7 @@ struct ArtStorm {
 }
 
 impl ArtStorm {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(keymap: Keymap, keymap_error: Option<String>, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
             icon: Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON.to_vec())),
@@ -150,6 +158,12 @@ impl ArtStorm {
             split_direction: SplitDirection::Right,
             next_tab_id: 0,
             root: None,
+            project_settings: ProjectSettings::default(),
+            project_settings_generation: 0,
+            project_settings_error: None,
+            keymap,
+            keymap_error,
+            settings_reload: None,
             index: None,
             root_generation: 0,
             tree: Folder::default(),
@@ -254,8 +268,12 @@ fn main() {
         return;
     }
     let initial = first.map(PathBuf::from);
+    let (keymap, keymap_error) = match Keymap::load() {
+        Ok(keymap) => (keymap, None),
+        Err(error) => (Keymap::default(), Some(format!("{error:#}"))),
+    };
     gpui_platform::application().run(move |cx: &mut App| {
-        editor::bind_keys(cx);
+        editor::bind_keys(&keymap, cx);
         let bounds = Bounds::centered(None, size(px(1200.), px(790.)), cx);
         let result = cx.open_window(
             WindowOptions {
@@ -271,7 +289,7 @@ fn main() {
             },
             move |window, cx| {
                 window.set_window_title("ArtStorm");
-                let view = cx.new(|cx| ArtStorm::new(cx));
+                let view = cx.new(|cx| ArtStorm::new(keymap, keymap_error, cx));
                 let weak = view.downgrade();
                 window.on_window_should_close(cx, move |window, cx| {
                     weak.update(cx, |view, cx| view.can_close_window(window, cx))

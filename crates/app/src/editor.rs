@@ -5,9 +5,9 @@ use editor_language::{BlockRange, Highlight, Language, lsp};
 use editor_workspace::normalize;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Div, ElementInputHandler,
-    EntityInputHandler, Font, Hsla, KeyBinding, Keystroke, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent, ShapedLine, TextAlign, TextRun,
-    UTF16Selection, Window, canvas, div, fill, font, point, prelude::*, px, size,
+    EntityInputHandler, Font, Hsla, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, ScrollWheelEvent, ShapedLine, TextAlign, TextRun, UTF16Selection,
+    Window, canvas, div, fill, font, point, prelude::*, px, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -17,6 +17,7 @@ use crate::{
     fold::VisibleRows,
     multicursor,
     pane::{PaneId, SplitDirection},
+    settings::{Keymap, ProjectSettings},
     ui::Palette,
 };
 
@@ -217,6 +218,9 @@ pub(crate) enum Command {
     Git,
     Terminal,
     Index,
+    ProjectSettings,
+    KeymapSettings,
+    ReloadSettings,
     Definition,
     FindReferences,
     RenameSymbol,
@@ -255,7 +259,7 @@ struct CommandContext {
 
 pub(crate) struct PaletteCommand {
     pub name: &'static str,
-    key: &'static str,
+    id: &'static str,
     command: Command,
     scope: CommandScope,
 }
@@ -276,21 +280,8 @@ impl PaletteCommand {
         }
     }
 
-    pub fn shortcut(&self) -> String {
-        let stroke = Keystroke::parse(self.key).expect("registered shortcut");
-        let mut label = String::new();
-        if stroke.modifiers.control {
-            label.push_str("Ctrl+");
-        }
-        if stroke.modifiers.shift {
-            label.push_str("Shift+");
-        }
-        let mut key = stroke.key.chars();
-        if let Some(initial) = key.next() {
-            label.push(initial.to_ascii_uppercase());
-            label.push_str(key.as_str());
-        }
-        label
+    pub fn shortcut(&self, keymap: &Keymap) -> String {
+        keymap.shortcut(self.id)
     }
 }
 
@@ -300,35 +291,51 @@ fn palette_commands(
 ) -> impl Iterator<Item = &'static PaletteCommand> {
     let query = query.to_lowercase();
     PALETTE_COMMANDS.iter().filter(move |entry| {
-        entry.is_available(context) && {
+        entry.command != Command::CommandPalette && entry.is_available(context) && {
             let name = entry.name.to_lowercase();
             query.split_whitespace().all(|word| name.contains(word))
         }
     })
 }
 
+pub(crate) struct BindingDefaults {
+    pub id: &'static str,
+    pub keys: &'static [&'static str],
+    pub configurable: bool,
+}
+
 macro_rules! commands {
-    ($( $action:ident => [$key:literal $(, $alternate:literal)*] $(in $context:literal)?
+    ($( $action:ident => [$($key:literal),*] $(in $context:literal)?
         => $command:expr $(; $name:literal, $scope:ident)? ),+ $(,)?) => {
         gpui::actions!(artstorm, [$($action),+]);
 
         const PALETTE_COMMANDS: &[PaletteCommand] = &[
             $($(PaletteCommand {
                 name: $name,
-                key: $key,
+                id: stringify!($action),
                 command: $command,
                 scope: CommandScope::$scope,
             },)?)+
         ];
 
-        pub(crate) fn bind_keys(cx: &mut App) {
+        pub(crate) const DEFAULT_BINDINGS: &[BindingDefaults] = &[
+            $(BindingDefaults {
+                id: stringify!($action),
+                keys: &[$($key),*],
+                configurable: commands!(@configurable $($name)?),
+            },)+
+        ];
+
+        fn key_bindings(keymap: &Keymap) -> Vec<KeyBinding> {
+            let mut bindings = Vec::new();
             $({
                 let context = commands!(@context $($context)?);
-                cx.bind_keys([
-                    KeyBinding::new($key, $action, Some(context)),
-                    $(KeyBinding::new($alternate, $action, Some(context)),)*
-                ]);
+                bindings.extend(
+                    keymap.keys(stringify!($action), &[$($key),*])
+                        .map(|key| KeyBinding::new(key, $action, Some(context))),
+                );
             })+
+            bindings
         }
 
         pub(crate) fn listen(root: Div, cx: &mut Context<ArtStorm>) -> Div {
@@ -340,10 +347,12 @@ macro_rules! commands {
     };
     (@context $context:literal) => { $context };
     (@context) => { "ArtStorm && WorkspaceInput" };
+    (@configurable $name:literal) => { true };
+    (@configurable) => { false };
 }
 
 commands! {
-    CommandPalette => ["ctrl-shift-p"] in "ArtStorm" => Command::CommandPalette,
+    CommandPalette => ["ctrl-shift-p"] in "ArtStorm" => Command::CommandPalette; "Палитра команд", Global,
     OpenFile => ["ctrl-o"] => Command::OpenFile; "Открыть файл", Global,
     OpenFolder => ["ctrl-shift-o"] => Command::OpenFolder; "Открыть папку", Global,
     Picker => ["ctrl-p"] => Command::Picker; "Найти файл по имени", Project,
@@ -355,6 +364,9 @@ commands! {
     Git => ["ctrl-shift-g"] => Command::Git; "Переключить панель Git", Project,
     Terminal => ["ctrl-shift-j"] in "ArtStorm" => Command::Terminal; "Переключить встроенный терминал", Project,
     Refresh => ["f5"] => Command::Index; "Обновить дерево файлов и Git", Project,
+    OpenProjectSettings => [] => Command::ProjectSettings; "Настройки проекта", Project,
+    OpenKeymap => [] => Command::KeymapSettings; "Сочетания клавиш", Global,
+    ReloadSettings => [] => Command::ReloadSettings; "Перечитать настройки", Global,
     Save => ["ctrl-s"] => Command::Save; "Сохранить файл", File,
     CloseTab => ["ctrl-w"] => Command::CloseTab; "Закрыть вкладку", File,
     NextTab => ["ctrl-tab"] => Command::NextTab; "Следующая вкладка", File,
@@ -411,7 +423,20 @@ commands! {
     PreviousMatch => ["shift-enter"] in "ArtStorm && FindInput" => Command::PreviousMatch,
 }
 
+pub(crate) fn bind_keys(keymap: &Keymap, cx: &mut App) {
+    let bindings = key_bindings(keymap);
+    cx.clear_key_bindings();
+    cx.bind_keys(bindings);
+}
+
 impl ArtStorm {
+    pub(crate) fn shortcut(&self, command: Command) -> String {
+        PALETTE_COMMANDS
+            .iter()
+            .find(|entry| entry.command == command)
+            .map_or_else(String::new, |entry| entry.shortcut(&self.keymap))
+    }
+
     fn command_context(&self) -> CommandContext {
         let tab = self.tab();
         let capabilities = tab.and_then(|tab| self.language_session(tab)?.capabilities);
@@ -459,7 +484,7 @@ impl ArtStorm {
                             view.run_palette_command(entry, window, cx);
                         }
                     })
-                    .shortcut(entry.shortcut())
+                    .shortcut(entry.shortcut(&self.keymap))
                 })
             })
             .collect()
@@ -631,13 +656,22 @@ impl ArtStorm {
                 } else if let Some(suggestions) = &self.suggestions {
                     self.accept_completion(suggestions.selected, window, cx);
                 } else {
+                    let settings = self
+                        .tab()
+                        .map_or_else(ProjectSettings::default, |tab| self.settings_for(tab));
                     self.finish_input_composition(window, cx);
                     if matches!(command, Command::Enter) {
                         self.start_input_trace();
                         if let Some(document) = self.input_mut() {
-                            document.insert_newline_with_indent();
+                            if settings.auto_indent {
+                                document.insert_newline_with_indent();
+                            } else {
+                                document.replace_selections(|_| "\n");
+                            }
                             self.input_changed(window, cx);
                         }
+                    } else if settings.soft_tabs() {
+                        self.insert_soft_tab(settings.tab_width, window, cx);
                     } else {
                         self.replace_text_in_range(None, "\t", window, cx);
                     }
@@ -711,13 +745,16 @@ impl ArtStorm {
             Command::FindInFile => self.open_find(false, window, cx),
             Command::ReplaceInFile => self.open_find(true, window, cx),
             Command::PreviousMatch => self.navigate_find(true, cx),
-            Command::Format => self.language_request(lsp::Request::Formatting, window, cx),
+            Command::Format => self.request_formatting(window, cx),
             Command::Git => self.toggle_git(window, cx),
             Command::Terminal => self.toggle_terminal(window, cx),
             Command::Index => {
                 self.refresh_index(window, cx);
                 self.refresh_git(window, cx);
             }
+            Command::ProjectSettings => self.open_settings_file(true, window, cx),
+            Command::KeymapSettings => self.open_settings_file(false, window, cx),
+            Command::ReloadSettings => self.reload_settings(window, cx),
             Command::Definition if matches!(surface, InputSurface::Editor(_)) => {
                 self.language_request(lsp::Request::Definition, window, cx)
             }
@@ -739,6 +776,15 @@ impl ArtStorm {
             Command::Zoom(amount) => self.zoom(amount, cx),
             Command::ResetZoom => self.zoom(14.0 - self.font_size, cx),
         }
+    }
+
+    fn insert_soft_tab(&mut self, tab_width: usize, window: &Window, cx: &mut Context<Self>) {
+        self.start_input_trace();
+        let Some(document) = self.input_mut() else {
+            return;
+        };
+        insert_soft_tabs(document, tab_width);
+        self.input_changed(window, cx);
     }
 
     pub fn zoom(&mut self, amount: f32, cx: &mut Context<Self>) {
@@ -1259,13 +1305,16 @@ impl ArtStorm {
         } else {
             px(font_size + 8.0)
         };
-        let encoding = if let InputSurface::Editor(pane) = surface {
-            self.pane(pane)
-                .and_then(|pane| self.buffer(pane.selected?))
-                .map_or_else(lsp::Encoding::default, |tab| self.language_encoding(tab))
+        let buffer = if let InputSurface::Editor(pane) = surface {
+            self.pane(pane).and_then(|pane| self.buffer(pane.selected?))
         } else {
-            lsp::Encoding::default()
+            None
         };
+        let encoding =
+            buffer.map_or_else(lsp::Encoding::default, |tab| self.language_encoding(tab));
+        let tab_width = buffer
+            .map_or_else(ProjectSettings::default, |tab| self.settings_for(tab))
+            .tab_width;
         let mut field_viewport = Viewport {
             reveal: true,
             ..Default::default()
@@ -1391,7 +1440,7 @@ impl ArtStorm {
             let line = visible.line(display_row);
             let start = document.line_start(line);
             let text = document.line(line);
-            let (display, tabs) = expand_tabs(&text);
+            let (display, tabs) = expand_tabs(&text, tab_width);
             while highlights
                 .get(highlight_start)
                 .is_some_and(|span| span.range.end <= start)
@@ -1599,6 +1648,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remapped_shortcuts_resolve_in_the_original_context() {
+        let configured: Keymap =
+            serde_json::from_str(r#"{"Save":["alt-s"],"Undo":[],"ToggleFold":["ctrl-alt-f"]}"#)
+                .unwrap();
+        let bindings = gpui::Keymap::new(key_bindings(&configured));
+        let matching_actions = |surface: InputSurface, key: &str| {
+            let stroke = gpui::Keystroke::parse(key).unwrap();
+            let context = gpui::KeyContext::parse(surface.key_context()).unwrap();
+            let (matches, pending) = bindings.bindings_for_input(&[stroke], &[context]);
+            assert!(!pending);
+            matches
+                .iter()
+                .map(|binding| binding.action().name())
+                .collect::<Vec<_>>()
+        };
+        let editor = InputSurface::Editor(0);
+        assert_eq!(matching_actions(editor, "alt-s"), ["artstorm::Save"]);
+        assert!(matching_actions(editor, "ctrl-s").is_empty());
+        assert!(matching_actions(editor, "ctrl-z").is_empty());
+        assert_eq!(
+            matching_actions(editor, "ctrl-alt-f"),
+            ["artstorm::ToggleFold"]
+        );
+        assert!(matching_actions(InputSurface::Picker, "ctrl-alt-f").is_empty());
+        assert_eq!(
+            matching_actions(InputSurface::Picker, "enter"),
+            ["artstorm::Enter"]
+        );
+    }
+
+    #[test]
+    fn soft_tabs_use_each_caret_column_and_undo_together() {
+        let original = "\tab\nяx";
+        let mut document = Document::new(original);
+        document.set_selections(
+            vec![
+                Selection::caret(2).into(),
+                Selection::caret(original.len()).into(),
+            ],
+            0,
+        );
+        insert_soft_tabs(&mut document, 4);
+        assert_eq!(document.snapshot().text(), "\ta   b\nяx  ");
+        document.undo();
+        assert_eq!(document.snapshot().text(), original);
+    }
+
+    #[test]
     fn cursor_moves_between_visible_lines_at_a_fold() {
         let document = Document::new("{\n    hidden();\n}\nnext();");
         let close = document.line_start(2);
@@ -1661,7 +1758,8 @@ mod tests {
     fn palette_filters_by_name_and_current_context() {
         let empty = CommandContext::default();
         assert!(palette_commands(&empty, "  ОТКРЫТЬ ФАЙЛ ").any(|entry| {
-            matches!(entry.command, Command::OpenFile) && entry.shortcut() == "Ctrl+O"
+            matches!(entry.command, Command::OpenFile)
+                && entry.shortcut(&Keymap::default()) == "Ctrl+O"
         }));
         assert_eq!(palette_commands(&empty, "поиск").count(), 0);
         assert_eq!(palette_commands(&empty, "git").count(), 0);
@@ -1681,10 +1779,12 @@ mod tests {
             ..file
         };
         assert!(palette_commands(&rust, "ФОРМАТ").any(|entry| {
-            matches!(entry.command, Command::Format) && entry.shortcut() == "Ctrl+Shift+I"
+            matches!(entry.command, Command::Format)
+                && entry.shortcut(&Keymap::default()) == "Ctrl+Shift+I"
         }));
         assert!(palette_commands(&rust, "символ").any(|entry| {
-            matches!(entry.command, Command::FindSymbol) && entry.shortcut() == "Ctrl+R"
+            matches!(entry.command, Command::FindSymbol)
+                && entry.shortcut(&Keymap::default()) == "Ctrl+R"
         }));
 
         let project = CommandContext {
@@ -1692,10 +1792,12 @@ mod tests {
             ..CommandContext::default()
         };
         assert!(palette_commands(&project, "git").any(|entry| {
-            matches!(entry.command, Command::Git) && entry.shortcut() == "Ctrl+Shift+G"
+            matches!(entry.command, Command::Git)
+                && entry.shortcut(&Keymap::default()) == "Ctrl+Shift+G"
         }));
         assert!(palette_commands(&project, "поиск проекте").any(|entry| {
-            matches!(entry.command, Command::FindText) && entry.shortcut() == "Ctrl+Shift+F"
+            matches!(entry.command, Command::FindText)
+                && entry.shortcut(&Keymap::default()) == "Ctrl+Shift+F"
         }));
         assert_eq!(palette_commands(&project, "поиск файле").count(), 0);
     }
@@ -1724,7 +1826,7 @@ mod tests {
             ("объединить области", "Ctrl+Shift+F3"),
         ] {
             let entry = palette_commands(&context, query).next().unwrap();
-            assert_eq!(entry.shortcut(), expected);
+            assert_eq!(entry.shortcut(&Keymap::default()), expected);
         }
     }
 
@@ -1750,13 +1852,39 @@ pub(crate) fn code_font() -> &'static str {
     }
 }
 
-fn expand_tabs(text: &str) -> (String, Vec<(usize, usize)>) {
+fn tab_spaces(column: usize, width: usize) -> usize {
+    width - column % width
+}
+
+fn insert_soft_tabs(document: &mut Document, tab_width: usize) {
+    let widths: Vec<_> = document
+        .selections()
+        .entries()
+        .iter()
+        .map(|cursor| {
+            let start = cursor.selection.range().start;
+            let line = document.line_start(document.line_at(start));
+            let column = document.slice(line..start).chars().fold(0, |column, ch| {
+                if ch == '\t' {
+                    column + tab_spaces(column, tab_width)
+                } else {
+                    column + 1
+                }
+            });
+            tab_spaces(column, tab_width)
+        })
+        .collect();
+    let spaces = " ".repeat(tab_width);
+    document.replace_selections(|index| &spaces[..widths[index]]);
+}
+
+fn expand_tabs(text: &str, tab_width: usize) -> (String, Vec<(usize, usize)>) {
     let mut display = String::with_capacity(text.len());
     let mut tabs = Vec::new();
     let mut column = 0;
     for (source, ch) in text.char_indices() {
         if ch == '\t' {
-            let width = 4 - column % 4;
+            let width = tab_spaces(column, tab_width);
             display.extend(std::iter::repeat_n(' ', width));
             tabs.push((source, width));
             column += width;
