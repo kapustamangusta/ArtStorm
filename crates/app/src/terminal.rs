@@ -11,10 +11,17 @@ use portable_pty::PtySize;
 
 use crate::{
     ArtStorm,
-    editor::code_font,
+    editor::{Command, code_font},
+    npm::Script,
     ui::{Palette, button},
 };
-use session::{INITIAL_SIZE, Session, Status};
+use session::{INITIAL_SIZE, Launch, Session, Status};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tab {
+    Shell,
+    Npm,
+}
 
 pub(crate) struct Terminal {
     session: Session,
@@ -25,19 +32,75 @@ pub(crate) struct Terminal {
 
 impl ArtStorm {
     pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.terminal.is_some() {
-            self.close_terminal(window, cx);
-            return;
+        if self.terminal_visible {
+            self.hide_terminal(window, cx);
+        } else if self.terminal_tab == Tab::Npm {
+            self.show_terminal_tab(Tab::Npm, window, cx);
+        } else {
+            self.show_shell(window, cx);
         }
+    }
+
+    fn show_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else {
             return;
         };
+        if self.terminal.is_none() {
+            self.terminal = self.create_terminal(Launch::Shell(root), cx);
+        }
+        self.show_terminal_tab(Tab::Shell, window, cx);
+    }
+
+    pub(crate) fn run_npm_script(
+        &mut self,
+        script: Script,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(terminal) = &self.npm_terminal {
+            terminal.read(cx).session.run_script(script);
+        } else {
+            self.npm_terminal = self.create_terminal(Launch::Npm(script), cx);
+            if self.npm_terminal.is_none() {
+                return;
+            }
+        }
+        self.show_terminal_tab(Tab::Npm, window, cx);
+    }
+
+    pub(crate) fn npm_script_running(&self, cx: &Context<Self>) -> bool {
+        self.npm_terminal.as_ref().is_some_and(|terminal| {
+            matches!(
+                terminal.read(cx).session.screen.lock().unwrap().status,
+                Status::Starting | Status::Running
+            )
+        })
+    }
+
+    pub(crate) fn stop_npm_script(&mut self, cx: &mut Context<Self>) {
+        if let Some(terminal) = &self.npm_terminal {
+            terminal.read(cx).session.stop_script();
+        }
+    }
+
+    pub(crate) fn restart_npm_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(terminal) = &self.npm_terminal {
+            terminal.read(cx).session.restart_script();
+            self.show_terminal_tab(Tab::Npm, window, cx);
+        }
+    }
+
+    fn create_terminal(
+        &mut self,
+        launch: Launch,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<Terminal>> {
         let (sender, receiver) = async_channel::bounded(1);
-        let session = match Session::spawn(root, sender) {
+        let session = match Session::spawn(launch, sender) {
             Ok(session) => session,
             Err(error) => {
                 self.report(format!("Не удалось открыть терминал: {error}"), cx);
-                return;
+                return None;
             }
         };
         let executor = cx.background_executor().clone();
@@ -51,29 +114,95 @@ impl ArtStorm {
             }
         });
         let focus = cx.focus_handle();
-        self.terminal = Some(cx.new(|_| Terminal {
+        Some(cx.new(|_| Terminal {
             session,
-            focus: focus.clone(),
+            focus,
             size: INITIAL_SIZE,
             _updates: updates,
-        }));
-        self.focus_terminal(&focus, window, cx);
+        }))
     }
 
-    pub(crate) fn close_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let focused = self.terminal_focused(window, cx);
-        if self.terminal.take().is_some() {
-            if focused {
-                self.focus.focus(window, cx);
-            }
-            cx.notify();
+    fn active_terminal(&self) -> Option<&Entity<Terminal>> {
+        if !self.terminal_visible {
+            return None;
+        }
+        match self.terminal_tab {
+            Tab::Shell => self.terminal.as_ref(),
+            Tab::Npm => self.npm_terminal.as_ref(),
         }
     }
 
+    fn show_terminal_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        let terminal = match tab {
+            Tab::Shell => &self.terminal,
+            Tab::Npm => &self.npm_terminal,
+        };
+        if let Some(terminal) = terminal {
+            let focus = terminal.read(cx).focus.clone();
+            self.terminal_tab = tab;
+            self.terminal_visible = true;
+            self.focus_terminal(&focus, window, cx);
+        }
+    }
+
+    fn hide_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.terminal_focused(window, cx);
+        self.terminal_visible = false;
+        if focused {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide_terminal(window, cx);
+        self.terminal = None;
+        if self.npm_terminal.is_some() {
+            self.show_terminal_tab(Tab::Npm, window, cx);
+        }
+    }
+
+    pub(crate) fn reset_terminals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide_terminal(window, cx);
+        self.terminal = None;
+        self.npm_terminal = None;
+        self.terminal_tab = Tab::Shell;
+    }
+
     pub(crate) fn terminal_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
-        self.terminal
-            .as_ref()
+        self.active_terminal()
             .is_some_and(|terminal| terminal.read(cx).focus.is_focused(window))
+    }
+
+    pub(crate) fn active_terminal_focus(&self, cx: &Context<Self>) -> Option<FocusHandle> {
+        self.active_terminal()
+            .map(|terminal| terminal.read(cx).focus.clone())
+    }
+
+    pub(crate) fn terminal_panel(&self, theme: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let terminal = self.active_terminal()?.clone();
+        let selected = self.terminal_tab;
+        let tabs = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .when(self.root.is_some(), |tabs| {
+                tabs.child(
+                    button("shell-tab", "Оболочка", "", theme)
+                        .when(selected == Tab::Shell, |tab| tab.bg(theme.selection))
+                        .on_click(cx.listener(|view, _, window, cx| view.show_shell(window, cx))),
+                )
+            })
+            .when(self.npm_terminal.is_some(), |tabs| {
+                tabs.child(
+                    button("npm-tab", "npm", "", theme)
+                        .when(selected == Tab::Npm, |tab| tab.bg(theme.selection))
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.show_terminal_tab(Tab::Npm, window, cx);
+                        })),
+                )
+            });
+        Some(Terminal::panel(terminal, tabs, self, theme, cx))
     }
 
     fn focus_terminal(&mut self, focus: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
@@ -93,22 +222,35 @@ impl ArtStorm {
 impl Terminal {
     pub(crate) fn panel(
         terminal: Entity<Self>,
+        tabs: Div,
+        app: &ArtStorm,
         theme: Palette,
-        font_size: f32,
         cx: &mut Context<ArtStorm>,
     ) -> Div {
         let view = terminal.read(cx);
         let focus = view.focus.clone();
         let paint_focus = focus.clone();
-        let status = match &view.session.screen.lock().unwrap().status {
-            Status::Starting => "Запуск оболочки…".to_string(),
-            Status::Running => String::new(),
-            Status::Done(message) => message.clone(),
+        let (script, status, can_stop) = {
+            let screen = view.session.screen.lock().unwrap();
+            let npm = screen.script.is_some();
+            let status = match &screen.status {
+                Status::Starting if npm => "Запуск npm…".to_string(),
+                Status::Starting => "Запуск оболочки…".to_string(),
+                Status::Running if npm => "Выполняется".to_string(),
+                Status::Running => String::new(),
+                Status::Stopping => "Остановка…".to_string(),
+                Status::Done(message) => message.clone(),
+            };
+            (
+                screen.script.clone(),
+                status,
+                matches!(screen.status, Status::Running | Status::Starting),
+            )
         };
         let layout = terminal.clone();
         let input = terminal.clone();
         let scroll = terminal.clone();
-        let font_size = px(font_size);
+        let font_size = px(app.font_size);
         let line_height = font_size * 1.35;
         let surface = canvas(
             move |bounds, window, cx| {
@@ -189,21 +331,69 @@ impl Terminal {
                     .items_center()
                     .gap_3()
                     .px_2()
-                    .h(px(32.))
+                    .min_h(px(32.))
+                    .flex_wrap()
                     .flex_none()
-                    .child("Терминал")
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(theme.muted)
-                            .child(status),
-                    )
-                    .child(button("close-terminal", "Закрыть", "", theme).on_click(
-                        cx.listener(|view, _, window, cx| view.close_terminal(window, cx)),
+                    .child(tabs)
+                    .child(div().flex_1().min_w_0())
+                    .when(script.is_some(), |header| {
+                        header
+                            .when(can_stop, |header| {
+                                header.child(
+                                    button(
+                                        "stop-npm",
+                                        "Остановить",
+                                        &app.shortcut(Command::StopNpmScript),
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        |view, _, window, cx| {
+                                            view.command(Command::StopNpmScript, window, cx)
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(
+                                button(
+                                    "restart-npm",
+                                    "Запустить снова",
+                                    &app.shortcut(Command::RestartNpmScript),
+                                    theme,
+                                )
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| {
+                                        view.command(Command::RestartNpmScript, window, cx)
+                                    },
+                                )),
+                            )
+                    })
+                    .when(script.is_none(), |header| {
+                        header.child(
+                            button("close-shell", "Закрыть оболочку", "", theme).on_click(
+                                cx.listener(|view, _, window, cx| view.close_shell(window, cx)),
+                            ),
+                        )
+                    })
+                    .child(button("hide-terminal", "Скрыть", "", theme).on_click(
+                        cx.listener(|view, _, window, cx| view.hide_terminal(window, cx)),
                     )),
             )
+            .when(script.is_some() || !status.is_empty(), |panel| {
+                let info = match script {
+                    Some(script) => {
+                        format!("npm run {} · {} · {status}", script.name, script.package)
+                    }
+                    None => status,
+                };
+                panel.child(
+                    div()
+                        .px_2()
+                        .pb_1()
+                        .truncate()
+                        .text_color(theme.muted)
+                        .child(info),
+                )
+            })
             .child(
                 div()
                     .track_focus(&focus)

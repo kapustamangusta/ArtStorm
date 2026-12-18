@@ -391,9 +391,7 @@ impl ArtStorm {
         } else if self.show_diagnostics {
             main = main.child(self.diagnostics_panel(theme, cx));
         }
-        main.children(self.terminal.as_ref().map(|terminal| {
-            crate::terminal::Terminal::panel(terminal.clone(), theme, self.font_size, cx)
-        }))
+        main.children(self.terminal_panel(theme, cx))
     }
 
     fn editor_pane(&self, pane: &Pane, theme: Palette, cx: &mut Context<Self>) -> Div {
@@ -768,7 +766,7 @@ impl ArtStorm {
                                 })),
                         )
                     })
-                    .when(self.root.is_some(), |bar| {
+                    .when(self.root.is_some() || self.npm_terminal.is_some(), |bar| {
                         bar.child(button("terminal", "Терминал", "", theme).on_click(
                             cx.listener(|view, _, window, cx| view.toggle_terminal(window, cx)),
                         ))
@@ -800,6 +798,7 @@ impl ArtStorm {
             PickerMode::Files => "Найти файл по имени".to_owned(),
             PickerMode::Symbols => "Перейти к символу в текущем файле".to_owned(),
             PickerMode::Text => "Поиск по тексту в проекте".to_owned(),
+            PickerMode::NpmScripts => "Запустить npm-скрипт".to_owned(),
             PickerMode::References(_) => {
                 format!("Использования символа ({})", picker.references.len())
             }
@@ -824,6 +823,9 @@ impl ArtStorm {
                     let (name, detail) = match result {
                         PickerResult::Command(entry) => {
                             (entry.name.to_owned(), entry.shortcut(&self.keymap))
+                        }
+                        PickerResult::NpmScript(script) => {
+                            (script.name.clone(), script.package.clone())
                         }
                         PickerResult::File(path) => (
                             basename(path),
@@ -1022,6 +1024,14 @@ impl ArtStorm {
                                     }
                                 } else if matches!(picker.mode, PickerMode::References(_)) {
                                     "Нет совпадений"
+                                } else if picker.mode == PickerMode::NpmScripts {
+                                    if picker.task.is_some() {
+                                        "Поиск npm-скриптов…"
+                                    } else if picker.npm_scripts.is_empty() {
+                                        "В проекте нет доступных npm-скриптов"
+                                    } else {
+                                        "Нет совпадений"
+                                    }
                                 } else if picker.mode == PickerMode::Rename {
                                     if picker.rename.is_some() {
                                         "Переименование…"
@@ -1048,6 +1058,14 @@ impl ArtStorm {
                                         .text_color(theme.muted)
                                         .child(message.to_owned()),
                                 )
+                            })
+                            .when(picker.npm_scripts.unreadable > 0, |element| {
+                                element.child(div().px_3().py_1().text_color(theme.muted).child(
+                                    format!(
+                                        "Не удалось прочитать package.json: {}",
+                                        picker.npm_scripts.unreadable
+                                    ),
+                                ))
                             })
                             .when(picker.truncated, |element| {
                                 element.child(

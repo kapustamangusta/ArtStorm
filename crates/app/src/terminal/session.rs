@@ -10,6 +10,11 @@ use std::{
 use anyhow::{Context as _, Result};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
+use crate::npm::Script;
+
+#[cfg(windows)]
+mod windows;
+
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -23,11 +28,13 @@ pub(super) const INITIAL_SIZE: PtySize = PtySize {
 pub(super) struct Screen {
     pub parser: vt100::Parser<Responses>,
     pub status: Status,
+    pub script: Option<Script>,
 }
 
 pub(super) enum Status {
     Starting,
     Running,
+    Stopping,
     Done(String),
 }
 
@@ -59,32 +66,70 @@ pub(super) struct Session {
 enum Command {
     Input(Vec<u8>),
     Resize(PtySize),
+    Run(Script),
+    Stop,
+    Restart,
+}
+
+#[derive(Clone)]
+pub(super) enum Launch {
+    Shell(PathBuf),
+    Npm(Script),
+}
+
+impl Launch {
+    fn script(&self) -> Option<&Script> {
+        match self {
+            Self::Shell(_) => None,
+            Self::Npm(script) => Some(script),
+        }
+    }
+
+    fn status(&self, result: Result<Outcome>) -> String {
+        match (self, result) {
+            (Self::Shell(_), Ok(Outcome::Exited(status))) => {
+                format!("Оболочка завершилась ({status})")
+            }
+            (Self::Npm(_), Ok(Outcome::Exited(status))) => {
+                format!("Скрипт завершился · код {}", status.exit_code())
+            }
+            (_, Ok(Outcome::Stopped)) => "Скрипт остановлен".into(),
+            (_, Ok(Outcome::Closed)) => "Терминал закрыт".into(),
+            (Self::Npm(script), Err(error)) => {
+                format!(
+                    "Не удалось выполнить npm run {} · {} · {error:#}",
+                    script.name, script.package
+                )
+            }
+            (Self::Shell(_), Err(error)) => format!("Ошибка терминала: {error:#}"),
+            (_, Ok(Outcome::Next(_))) => unreachable!(),
+        }
+    }
+}
+
+enum Outcome {
+    Exited(portable_pty::ExitStatus),
+    Stopped,
+    Closed,
+    Next(Launch),
+}
+
+fn parser(size: PtySize) -> vt100::Parser<Responses> {
+    vt100::Parser::new_with_callbacks(size.rows, size.cols, 2000, Responses::default())
 }
 
 impl Session {
-    pub fn spawn(root: PathBuf, updates: async_channel::Sender<()>) -> io::Result<Self> {
+    pub fn spawn(launch: Launch, updates: async_channel::Sender<()>) -> io::Result<Self> {
         let screen = Arc::new(Mutex::new(Screen {
-            parser: vt100::Parser::new_with_callbacks(
-                INITIAL_SIZE.rows,
-                INITIAL_SIZE.cols,
-                2000,
-                Responses::default(),
-            ),
+            parser: parser(INITIAL_SIZE),
             status: Status::Starting,
+            script: launch.script().cloned(),
         }));
         let (commands, receiver) = mpsc::channel();
         let worker_screen = screen.clone();
         thread::Builder::new()
             .name("terminal-session".into())
-            .spawn(move || {
-                let result = run(&root, &receiver, &worker_screen, &updates);
-                worker_screen.lock().unwrap().status = Status::Done(match result {
-                    Ok(Some(status)) => format!("Оболочка завершилась ({status})"),
-                    Ok(None) => "Терминал закрыт".into(),
-                    Err(error) => format!("Ошибка терминала: {error:#}"),
-                });
-                let _ = updates.try_send(());
-            })?;
+            .spawn(move || work(launch, receiver, worker_screen, updates))?;
         Ok(Self { screen, commands })
     }
 
@@ -100,6 +145,79 @@ impl Session {
 
     pub fn resize(&self, size: PtySize) {
         let _ = self.commands.send(Command::Resize(size));
+    }
+
+    pub fn run_script(&self, script: Script) {
+        let _ = self.commands.send(Command::Run(script));
+    }
+
+    pub fn stop_script(&self) {
+        let _ = self.commands.send(Command::Stop);
+    }
+
+    pub fn restart_script(&self) {
+        let _ = self.commands.send(Command::Restart);
+    }
+}
+
+fn work(
+    mut launch: Launch,
+    commands: mpsc::Receiver<Command>,
+    screen: Arc<Mutex<Screen>>,
+    updates: async_channel::Sender<()>,
+) {
+    let mut size = INITIAL_SIZE;
+    loop {
+        {
+            let mut state = screen.lock().unwrap();
+            state.parser = parser(size);
+            state.status = Status::Starting;
+            state.script = launch.script().cloned();
+        }
+        let _ = updates.try_send(());
+        let result = match run(&launch, &mut size, &commands, &screen, &updates) {
+            Ok(Outcome::Next(next)) => {
+                launch = next;
+                continue;
+            }
+            Ok(Outcome::Closed) => return,
+            result => result,
+        };
+        let error = result.is_err();
+        let message = launch.status(result);
+        {
+            let mut state = screen.lock().unwrap();
+            if error && launch.script().is_some() {
+                let line = format!("\r\n{message}\r\n");
+                state.parser.process(line.as_bytes());
+            }
+            state.status = Status::Done(message);
+        }
+        let _ = updates.try_send(());
+        if matches!(launch, Launch::Shell(_)) {
+            return;
+        }
+        loop {
+            match commands.recv() {
+                Ok(Command::Run(script)) => {
+                    launch = Launch::Npm(script);
+                    break;
+                }
+                Ok(Command::Restart) => break,
+                Ok(Command::Resize(new_size)) => {
+                    size = new_size;
+                    screen
+                        .lock()
+                        .unwrap()
+                        .parser
+                        .screen_mut()
+                        .set_size(size.rows, size.cols);
+                    let _ = updates.try_send(());
+                }
+                Ok(Command::Input(_) | Command::Stop) => {}
+                Err(_) => return,
+            }
+        }
     }
 }
 
@@ -123,12 +241,41 @@ fn shell(root: &Path) -> CommandBuilder {
 }
 
 fn run(
-    root: &Path,
+    launch: &Launch,
+    size: &mut PtySize,
     commands: &mpsc::Receiver<Command>,
     screen: &Arc<Mutex<Screen>>,
     updates: &async_channel::Sender<()>,
-) -> Result<Option<portable_pty::ExitStatus>> {
-    let pair = native_pty_system().openpty(INITIAL_SIZE)?;
+) -> Result<Outcome> {
+    let script = launch.script();
+    #[cfg(windows)]
+    let mut job = None;
+    let command = match launch {
+        Launch::Shell(root) => shell(root),
+        Launch::Npm(script) => {
+            anyhow::ensure!(
+                script.directory.join("package.json").is_file(),
+                "package.json отсутствует в {}",
+                script.directory.display()
+            );
+            #[cfg(windows)]
+            let mut command = {
+                let (prepared, command) = windows::NpmJob::prepare(script)?;
+                job = Some(prepared);
+                command
+            };
+            #[cfg(unix)]
+            let mut command = {
+                let mut command = CommandBuilder::new("npm");
+                command.args(["run", "--", &script.name]);
+                command
+            };
+            command.cwd(&script.directory);
+            command.env("TERM", "xterm");
+            command
+        }
+    };
+    let pair = native_pty_system().openpty(*size)?;
     let mut reader = pair.master.try_clone_reader()?;
     let writer = Arc::new(Mutex::new(pair.master.take_writer()?));
     let reply_writer = Arc::downgrade(&writer);
@@ -201,40 +348,67 @@ fn run(
             Ok(())
         })?;
 
-    let child = pair
-        .slave
-        .spawn_command(shell(root))
-        .context("запуск оболочки");
+    let child = pair.slave.spawn_command(command).with_context(|| {
+        if script.is_some() {
+            "запуск npm. Проверьте, что npm доступен в PATH"
+        } else {
+            "запуск оболочки"
+        }
+    });
     drop(pair.slave);
 
     let result = child.and_then(|mut child| {
-        screen.lock().unwrap().status = Status::Running;
-        let _ = updates.try_send(());
         let result = (|| {
+            #[cfg(windows)]
+            if let Some(job) = &job {
+                job.start(child.as_ref())?;
+            }
+            screen.lock().unwrap().status = Status::Running;
+            let _ = updates.try_send(());
             loop {
                 if let Some(status) = child.try_wait()? {
-                    return Ok(Some(status));
+                    return Ok(Outcome::Exited(status));
                 }
                 match commands.recv_timeout(Duration::from_millis(100)) {
                     Ok(Command::Input(bytes)) => writer.lock().unwrap().write_all(&bytes)?,
-                    Ok(Command::Resize(size)) => {
+                    Ok(Command::Resize(new_size)) => {
+                        *size = new_size;
                         screen
                             .lock()
                             .unwrap()
                             .parser
                             .screen_mut()
                             .set_size(size.rows, size.cols);
-                        pair.master.resize(size)?;
+                        pair.master.resize(*size)?;
                         let _ = updates.try_send(());
                     }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+                    Ok(Command::Run(script)) => return Ok(Outcome::Next(Launch::Npm(script))),
+                    Ok(Command::Restart) => return Ok(Outcome::Next(launch.clone())),
+                    Ok(Command::Stop) => return Ok(Outcome::Stopped),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(Outcome::Closed),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
             }
         })();
-        if !matches!(result, Ok(Some(_))) {
+        let exited = matches!(result, Ok(Outcome::Exited(_)));
+        if script.is_some() {
+            if !exited {
+                screen.lock().unwrap().status = Status::Stopping;
+                let _ = updates.try_send(());
+            }
             #[cfg(unix)]
-            if let Some(group) = pair.master.process_group_leader() {
+            if let Some(pid) = child.process_id() {
+                // portable-pty starts the command as the leader of its own process group.
+                unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+            }
+            #[cfg(windows)]
+            drop(job.take());
+        }
+        if !exited {
+            #[cfg(unix)]
+            if script.is_none()
+                && let Some(group) = pair.master.process_group_leader()
+            {
                 // The foreground job has its own process group when the shell uses job control.
                 unsafe { libc::kill(-group, libc::SIGHUP) };
             }
@@ -303,7 +477,7 @@ server.listen(0, '127.0.0.1', () => {
         .unwrap();
 
         let (sender, _updates) = async_channel::bounded(1);
-        let session = Session::spawn(project.path().to_path_buf(), sender).unwrap();
+        let session = Session::spawn(Launch::Shell(project.path().to_path_buf()), sender).unwrap();
         session.write(b"npm run dev\r".to_vec());
         let address = wait_for(&session, "npm startup", || {
             let screen = session.screen.lock().unwrap();
@@ -325,5 +499,134 @@ server.listen(0, '127.0.0.1', () => {
         wait_for(&session, "Ctrl+C", || {
             TcpStream::connect(address).is_err().then_some(())
         });
+    }
+
+    #[test]
+    #[ignore = "requires Node.js and npm on PATH"]
+    fn managed_npm_uses_the_nested_package_and_reports_the_exit_code() {
+        let project = tempfile::tempdir().unwrap();
+        let package = project
+            .path()
+            .join("packages")
+            .join("приложение с пробелами");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            project.path().join("package.json"),
+            r#"{"scripts":{"build":"echo WRONG_PACKAGE"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"scripts":{"build & check %done%":"node check.cjs"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            package.join("check.cjs"),
+            "require('node:fs').writeFileSync('ran-here', 'ok'); console.log('BUILD_EXIT'); process.exitCode = 7;",
+        )
+        .unwrap();
+        let (sender, _updates) = async_channel::bounded(1);
+        let session = Session::spawn(
+            Launch::Npm(Script {
+                name: "build & check %done%".into(),
+                directory: package.clone(),
+                package: "nested app".into(),
+            }),
+            sender,
+        )
+        .unwrap();
+        wait_for(&session, "npm exit", || {
+            let state = session.screen.lock().unwrap();
+            if let Status::Done(message) = &state.status {
+                assert!(
+                    message.ends_with("код 7"),
+                    "{message}\n{}",
+                    state.parser.screen().contents()
+                );
+                assert!(state.parser.screen().contents().contains("BUILD_EXIT"));
+                return Some(());
+            }
+            None
+        });
+        assert!(package.join("ran-here").is_file());
+    }
+
+    #[test]
+    #[ignore = "requires Node.js and npm on PATH"]
+    fn managed_npm_stops_children_and_restarts_on_the_same_port() {
+        let project = tempfile::tempdir().unwrap();
+        fs::write(
+            project.path().join("package.json"),
+            r#"{"scripts":{"dev":"node dev.cjs"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            project.path().join("dev.cjs"),
+            r#"const fs = require('node:fs');
+const file = 'server.json';
+const last = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {port: 0, run: 0};
+const server = require('node:net').createServer(socket => socket.end());
+server.listen(last.port, '127.0.0.1', () => {
+    const port = server.address().port;
+    const run = last.run + 1;
+    fs.writeFileSync(file, JSON.stringify({port, run}));
+    console.log('READY_' + run);
+});"#,
+        )
+        .unwrap();
+        let (sender, _updates) = async_channel::bounded(1);
+        let session = Session::spawn(
+            Launch::Npm(Script {
+                name: "dev".into(),
+                directory: project.path().to_owned(),
+                package: ".".into(),
+            }),
+            sender,
+        )
+        .unwrap();
+        let ready = |run| {
+            wait_for(&session, "dev server startup", || {
+                let state = session.screen.lock().unwrap();
+                if let Status::Done(message) = &state.status
+                    && message != "Скрипт остановлен"
+                {
+                    panic!("{message}\n{}", state.parser.screen().contents());
+                }
+                if !state
+                    .parser
+                    .screen()
+                    .contents()
+                    .contains(&format!("READY_{run}"))
+                {
+                    return None;
+                }
+                let info: serde_json::Value =
+                    serde_json::from_slice(&fs::read(project.path().join("server.json")).ok()?)
+                        .ok()?;
+                Some(("127.0.0.1", info["port"].as_u64()? as u16))
+            })
+        };
+        let address = ready(1);
+        assert!(TcpStream::connect(address).is_ok());
+        session.restart_script();
+        assert_eq!(ready(2), address);
+        session.stop_script();
+        wait_for(&session, "npm stop", || {
+            matches!(&session.screen.lock().unwrap().status, Status::Done(message)
+                if message == "Скрипт остановлен")
+            .then_some(())
+        });
+        assert!(TcpStream::connect(address).is_err());
+        session.restart_script();
+        assert_eq!(ready(3), address);
+        drop(session);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while TcpStream::connect(address).is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "server survived closing the terminal"
+            );
+            thread::sleep(Duration::from_millis(40));
+        }
     }
 }

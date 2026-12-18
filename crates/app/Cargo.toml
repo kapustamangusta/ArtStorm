@@ -14,13 +14,14 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.9", default-fea
 portable-pty = "0.9"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 tempfile = "3"
 unicode-segmentation.workspace = true
 vt100 = "0.16"
 
 [target.'cfg(windows)'.dependencies]
 sha2 = "0.10"
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_JobObjects"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -199,7 +199,7 @@ impl ArtStorm {
     ) {
         if self.root.as_ref() != Some(&root) {
             self.project_settings = ProjectSettings::default();
-            self.close_terminal(window, cx);
+            self.reset_terminals(window, cx);
             for pane in &mut self.panes {
                 pane.open_generation += 1;
             }
@@ -431,6 +431,7 @@ impl ArtStorm {
             highlights: Vec::new(),
             blocks: Vec::new(),
             highlight_version: None,
+            npm_gutter: None,
             diagnostics: Vec::new(),
         };
         buffer.use_workspace_root(self.root.as_deref());
@@ -694,7 +695,11 @@ impl ArtStorm {
             self.close_picker(window, cx);
             return;
         }
-        if matches!(mode, PickerMode::Files | PickerMode::Text) && self.root.is_none() {
+        if matches!(
+            mode,
+            PickerMode::Files | PickerMode::Text | PickerMode::NpmScripts
+        ) && self.root.is_none()
+        {
             self.choose_path(true, window, cx);
             return;
         }
@@ -714,6 +719,7 @@ impl ArtStorm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let return_to_terminal = self.terminal_focused(window, cx);
         self.finish_input_composition(window, cx);
         if mode != PickerMode::Commands {
             self.close_find(window, cx);
@@ -727,29 +733,36 @@ impl ArtStorm {
             results: Vec::new(),
             symbols: Vec::new(),
             references: Vec::new(),
+            npm_scripts: Default::default(),
             rename: None,
             rename_error: None,
             selected: 0,
             truncated: false,
+            return_to_terminal,
             search_token: Arc::new(()),
             task: None,
         });
         self.focus.focus(window, cx);
-        if mode == PickerMode::Symbols {
-            self.load_symbols(window, cx);
-        } else {
-            self.search_picker(window, cx);
+        match mode {
+            PickerMode::Symbols => self.load_symbols(window, cx),
+            PickerMode::NpmScripts => self.load_npm_scripts(window, cx),
+            _ => self.search_picker(window, cx),
         }
         cx.notify();
     }
 
     pub fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.picker.take().is_none() {
+        let Some(picker) = self.picker.take() else {
             return false;
-        }
+        };
         self.dragging = false;
         self.picker_layout = None;
-        self.focus.focus(window, cx);
+        let focus = picker
+            .return_to_terminal
+            .then(|| self.active_terminal_focus(cx))
+            .flatten()
+            .unwrap_or_else(|| self.focus.clone());
+        focus.focus(window, cx);
         cx.notify();
         true
     }
@@ -788,8 +801,9 @@ impl ArtStorm {
             return;
         };
         match picker.mode {
-            PickerMode::Commands => return self.search_commands(),
+            PickerMode::Commands => return self.search_commands(cx),
             PickerMode::Symbols => return picker.filter_symbols(),
+            PickerMode::NpmScripts => return picker.filter_npm_scripts(),
             PickerMode::Rename => {
                 picker.rename_error = None;
                 return;
@@ -912,6 +926,10 @@ impl ArtStorm {
                 self.jump_to(symbol.byte, window, cx);
                 return;
             }
+            PickerResult::NpmScript(script) => {
+                self.run_npm_script(script, window, cx);
+                return;
+            }
             PickerResult::Reference(reference, encoding) => {
                 self.close_picker(window, cx);
                 self.open_file(
@@ -1018,6 +1036,15 @@ impl ArtStorm {
         let Some(tab) = self.buffers.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
+        if tab
+            .file
+            .path
+            .file_name()
+            .is_some_and(|name| name == "package.json")
+        {
+            tab.analyze_npm_gutter(window, cx);
+            return;
+        }
         let Some(language) = tab.language else { return };
         let syntax = tab.syntax.clone();
         let snapshot = tab.file.document.snapshot();

@@ -6,6 +6,7 @@ mod fold;
 mod git;
 mod menu;
 mod multicursor;
+mod npm;
 mod pane;
 mod project;
 mod quick_fix;
@@ -54,6 +55,7 @@ struct Buffer {
     highlights: Vec<Highlight>,
     blocks: Vec<BlockRange>,
     highlight_version: Option<u64>,
+    npm_gutter: Option<(u64, Vec<(usize, String)>)>,
     diagnostics: Vec<lsp::Diagnostic>,
 }
 
@@ -76,10 +78,12 @@ struct Picker {
     results: Vec<PickerResult>,
     symbols: Vec<Symbol>,
     references: Vec<lsp::Reference>,
+    npm_scripts: npm::Scripts,
     rename: Option<refactor::RenameRequest>,
     rename_error: Option<String>,
     selected: usize,
     truncated: bool,
+    return_to_terminal: bool,
     search_token: Arc<()>,
     task: Option<Task<()>>,
 }
@@ -91,6 +95,7 @@ enum PickerMode {
     Symbols,
     Text,
     References(lsp::Encoding),
+    NpmScripts,
     Rename,
 }
 
@@ -100,6 +105,7 @@ enum PickerResult {
     Symbol(Symbol),
     Text(TextMatch),
     Reference(lsp::Reference, lsp::Encoding),
+    NpmScript(npm::Script),
 }
 
 struct Suggestions {
@@ -133,6 +139,9 @@ struct ArtStorm {
     find: Option<FindBar>,
     git: Option<git::GitPanel>,
     terminal: Option<gpui::Entity<terminal::Terminal>>,
+    npm_terminal: Option<gpui::Entity<terminal::Terminal>>,
+    terminal_tab: terminal::Tab,
+    terminal_visible: bool,
     suggestions: Option<Suggestions>,
     languages: HashMap<ServerKey, LanguageSession>,
     lsp_generation: u64,
@@ -179,6 +188,9 @@ impl ArtStorm {
             find: None,
             git: None,
             terminal: None,
+            npm_terminal: None,
+            terminal_tab: terminal::Tab::Shell,
+            terminal_visible: false,
             suggestions: None,
             languages: HashMap::new(),
             lsp_generation: 0,

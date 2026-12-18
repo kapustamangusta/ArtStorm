@@ -5,9 +5,9 @@ use editor_language::{BlockRange, Highlight, Language, lsp};
 use editor_workspace::normalize;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Div, ElementInputHandler,
-    EntityInputHandler, Font, Hsla, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollWheelEvent, ShapedLine, TextAlign, TextRun, UTF16Selection,
-    Window, canvas, div, fill, font, point, prelude::*, px, size,
+    EntityInputHandler, Font, HitboxBehavior, Hsla, KeyBinding, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent, ShapedLine, TextAlign, TextRun,
+    UTF16Selection, Window, canvas, div, fill, font, point, prelude::*, px, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -84,6 +84,7 @@ struct Row {
     shaped: ShapedLine,
     number: Option<ShapedLine>,
     fold: Option<FoldControl>,
+    npm: Option<NpmControl>,
     selections: Vec<(Pixels, Pixels)>,
     carets: Vec<Pixels>,
     matches: Vec<(Pixels, Pixels, bool)>,
@@ -94,6 +95,11 @@ struct FoldControl {
     block: BlockRange,
     arrow: ShapedLine,
     ellipsis: Option<ShapedLine>,
+}
+
+struct NpmControl {
+    names: Vec<String>,
+    icon: ShapedLine,
 }
 
 impl Row {
@@ -167,6 +173,21 @@ impl EditorLayout {
             && (origin.y..origin.y + self.row_height).contains(&point.y))
         .then_some(fold.block)
     }
+
+    fn npm_button_bounds(&self, row: &Row) -> Bounds<Pixels> {
+        Bounds::new(
+            point(self.fold_left, self.origin(row).y),
+            size(self.text_left - self.fold_left - px(3.), self.row_height),
+        )
+    }
+
+    fn npm_at(&self, point: Point<Pixels>) -> Option<(u64, u64, Vec<String>)> {
+        let row = self.row_at(point)?;
+        let button = row.npm.as_ref()?;
+        self.npm_button_bounds(row)
+            .contains(&point)
+            .then(|| (self.tab_id.unwrap(), self.version, button.names.clone()))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -217,6 +238,9 @@ pub(crate) enum Command {
     Format,
     Git,
     Terminal,
+    RunNpmScript,
+    StopNpmScript,
+    RestartNpmScript,
     Index,
     ProjectSettings,
     KeymapSettings,
@@ -243,6 +267,8 @@ enum CommandScope {
     Folding,
     Project,
     Split,
+    RunningNpm,
+    PreviousNpm,
 }
 
 #[derive(Default)]
@@ -255,6 +281,8 @@ struct CommandContext {
     rename: bool,
     project: bool,
     split: bool,
+    running_npm: bool,
+    previous_npm: bool,
 }
 
 pub(crate) struct PaletteCommand {
@@ -277,6 +305,8 @@ impl PaletteCommand {
             CommandScope::Folding => context.language.is_some_and(Language::folds_braces),
             CommandScope::Project => context.project,
             CommandScope::Split => context.split,
+            CommandScope::RunningNpm => context.running_npm,
+            CommandScope::PreviousNpm => context.previous_npm,
         }
     }
 
@@ -363,6 +393,9 @@ commands! {
     Format => ["ctrl-shift-i"] => Command::Format; "Форматировать файл", Formatting,
     Git => ["ctrl-shift-g"] => Command::Git; "Переключить панель Git", Project,
     Terminal => ["ctrl-shift-j"] in "ArtStorm" => Command::Terminal; "Переключить встроенный терминал", Project,
+    RunNpmScript => [] in "ArtStorm" => Command::RunNpmScript; "Запустить npm-скрипт", Project,
+    StopNpmScript => [] in "ArtStorm" => Command::StopNpmScript; "Остановить npm-скрипт", RunningNpm,
+    RestartNpmScript => [] in "ArtStorm" => Command::RestartNpmScript; "Запустить npm-скрипт снова", PreviousNpm,
     Refresh => ["f5"] => Command::Index; "Обновить дерево файлов и Git", Project,
     OpenProjectSettings => [] => Command::ProjectSettings; "Настройки проекта", Project,
     OpenKeymap => [] => Command::KeymapSettings; "Сочетания клавиш", Global,
@@ -449,11 +482,13 @@ impl ArtStorm {
             rename: capabilities.is_some_and(|capabilities| capabilities.rename),
             project: self.root.is_some(),
             split: self.panes.len() > 1,
+            running_npm: false,
+            previous_npm: self.npm_terminal.is_some(),
         }
     }
 
-    pub fn search_commands(&mut self) {
-        let context = self.command_context();
+    pub fn search_commands(&mut self, cx: &Context<Self>) {
+        let context = self.palette_context(cx);
         let Some(picker) = &mut self.picker else {
             return;
         };
@@ -462,6 +497,13 @@ impl ArtStorm {
             .map(PickerResult::Command)
             .collect();
         picker.selected = 0;
+    }
+
+    fn palette_context(&self, cx: &Context<Self>) -> CommandContext {
+        CommandContext {
+            running_npm: self.npm_script_running(cx),
+            ..self.command_context()
+        }
     }
 
     pub(crate) fn menu_commands(
@@ -496,8 +538,8 @@ impl ArtStorm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !entry.is_available(&self.command_context()) {
-            self.search_commands();
+        if !entry.is_available(&self.palette_context(cx)) {
+            self.search_commands(cx);
             cx.notify();
             return;
         }
@@ -748,6 +790,9 @@ impl ArtStorm {
             Command::Format => self.request_formatting(window, cx),
             Command::Git => self.toggle_git(window, cx),
             Command::Terminal => self.toggle_terminal(window, cx),
+            Command::RunNpmScript => self.open_picker(PickerMode::NpmScripts, window, cx),
+            Command::StopNpmScript => self.stop_npm_script(cx),
+            Command::RestartNpmScript => self.restart_npm_script(window, cx),
             Command::Index => {
                 self.refresh_index(window, cx);
                 self.refresh_git(window, cx);
@@ -1052,6 +1097,9 @@ impl ArtStorm {
         let fold = self
             .layout_for(surface)
             .and_then(|layout| layout.fold_at(event.position));
+        let npm = (!context_click)
+            .then(|| self.layout_for(surface)?.npm_at(event.position))
+            .flatten();
         if shares_input
             && let Some(byte) = &mut byte
             && let Some(document) = self.input_mut()
@@ -1099,6 +1147,26 @@ impl ArtStorm {
         if let Some(block) = fold {
             self.dragging = false;
             self.toggle_fold(block, false, cx);
+            return;
+        }
+        if let Some((id, version, names)) = npm {
+            self.dragging = false;
+            if let [name] = names.as_slice() {
+                self.run_npm_from_manifest(id, version, name.clone(), window, cx);
+            } else {
+                let items = names
+                    .into_iter()
+                    .map(|name| {
+                        crate::menu::MenuItem::new(
+                            format!("Запустить {name}"),
+                            move |view, window, cx| {
+                                view.run_npm_from_manifest(id, version, name.clone(), window, cx)
+                            },
+                        )
+                    })
+                    .collect();
+                self.show_context_menu(event.position, vec![items], cx);
+            }
             return;
         }
         if surface.adds_cursor(event) {
@@ -1212,11 +1280,31 @@ impl ArtStorm {
         let input_active = surface == self.input_surface() && self.input().is_some();
         let input = canvas(
             move |bounds, window, cx| {
-                view.update(cx, |view, _| {
+                let layout = view.update(cx, |view, _| {
                     view.prepare_layout(surface, bounds, window, theme)
-                })
+                });
+                let npm_buttons = layout
+                    .as_ref()
+                    .map(|layout| {
+                        layout
+                            .rows
+                            .iter()
+                            .filter(|row| row.npm.is_some())
+                            .map(|row| {
+                                window.insert_hitbox(
+                                    layout.npm_button_bounds(row),
+                                    HitboxBehavior::Normal,
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                (layout, npm_buttons)
             },
-            move |bounds, layout, window, cx| {
+            move |bounds, (layout, npm_buttons), window, cx| {
+                for button in &npm_buttons {
+                    window.set_cursor_style(CursorStyle::PointingHand, button);
+                }
                 if input_active {
                     window.handle_input(
                         &focus,
@@ -1306,16 +1394,23 @@ impl ArtStorm {
         } else {
             px(font_size + 8.0)
         };
-        let buffer = if let InputSurface::Editor(pane) = surface {
-            self.pane(pane).and_then(|pane| self.buffer(pane.selected?))
+        let selected = if let InputSurface::Editor(pane) = surface {
+            self.pane(pane).and_then(|pane| pane.selected)
         } else {
             None
         };
+        let buffer = selected.and_then(|id| self.buffers.iter().find(|tab| tab.id == id));
         let encoding =
             buffer.map_or_else(lsp::Encoding::default, |tab| self.language_encoding(tab));
         let tab_width = buffer
             .map_or_else(ProjectSettings::default, |tab| self.settings_for(tab))
             .tab_width;
+        let npm_scripts = buffer
+            .and_then(|tab| {
+                let (version, scripts) = tab.npm_gutter.as_ref()?;
+                (*version == tab.file.document.version()).then_some(scripts.as_slice())
+            })
+            .unwrap_or_default();
         let mut field_viewport = Viewport {
             reveal: true,
             ..Default::default()
@@ -1410,6 +1505,8 @@ impl ArtStorm {
             cursor.selection.range().end < document.line_start(first_line)
         });
         let mut highlight_start = 0;
+        let mut npm_start =
+            npm_scripts.partition_point(|(offset, _)| *offset < document.line_start(first_line));
         let mut layout = EditorLayout {
             bounds,
             text_left: bounds.left() + gutter,
@@ -1497,6 +1594,25 @@ impl ArtStorm {
                         ellipsis: folded.map(|_| shape_marker(" …", theme.muted)),
                     }
                 });
+            npm_start += npm_scripts[npm_start..].partition_point(|(offset, _)| *offset < start);
+            let npm_end = npm_start
+                + npm_scripts[npm_start..]
+                    .partition_point(|(offset, _)| *offset < start + text.len());
+            let npm = (npm_end > npm_start).then(|| {
+                let names = npm_scripts[npm_start..npm_end]
+                    .iter()
+                    .map(|(_, name)| name.clone())
+                    .collect();
+                let label = "▶";
+                let icon = window.text_system().shape_line(
+                    label.into(),
+                    px(font_size),
+                    &[run(label.len(), &font, theme.accent)],
+                    None,
+                );
+                NpmControl { names, icon }
+            });
+            npm_start = npm_end;
             let mut row = Row {
                 line,
                 display_row,
@@ -1506,6 +1622,7 @@ impl ArtStorm {
                 shaped,
                 number,
                 fold,
+                npm,
                 selections: Vec::new(),
                 carets: Vec::new(),
                 matches: Vec::new(),
@@ -1814,6 +1931,7 @@ mod tests {
             rename: true,
             project: true,
             split: true,
+            ..Default::default()
         };
         for (query, expected) in [
             ("уменьшить", "Ctrl+-"),
@@ -1981,6 +2099,12 @@ fn paint_layout(
             let at = point(layout.fold_left, origin.y);
             let _ = fold
                 .arrow
+                .paint(at, layout.row_height, TextAlign::Left, None, window, cx);
+        }
+        if let Some(npm) = &row.npm {
+            let at = point(layout.fold_left, origin.y);
+            let _ = npm
+                .icon
                 .paint(at, layout.row_height, TextAlign::Left, None, window, cx);
         }
     }

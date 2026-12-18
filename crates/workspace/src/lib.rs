@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use editor_core::{Document, Snapshot};
-use ignore::WalkBuilder;
+use ignore::{Walk, WalkBuilder};
 
 #[derive(Clone, Copy)]
 enum LineEnding {
@@ -194,15 +194,34 @@ pub struct FileIndex {
     pub warnings: usize,
 }
 
+fn project_files(root: &Path, skip_dependencies: bool) -> Walk {
+    WalkBuilder::new(root)
+        .hidden(false)
+        .require_git(false)
+        .filter_entry(move |entry| {
+            entry.depth() == 0
+                || (entry.file_name() != ".git"
+                    && (!skip_dependencies || entry.file_name() != "node_modules"))
+        })
+        .build()
+}
+
+pub fn package_manifests(root: &Path, cancelled: impl Fn() -> bool) -> Vec<PathBuf> {
+    project_files(root, true)
+        .take_while(|_| !cancelled())
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_name() == "package.json"
+                && entry.file_type().is_some_and(|kind| kind.is_file())
+        })
+        .map(|entry| entry.into_path())
+        .collect()
+}
+
 impl FileIndex {
     pub fn build(root: &Path) -> Self {
         let mut index = Self::default();
-        let walker = WalkBuilder::new(root)
-            .hidden(false)
-            .require_git(false)
-            .filter_entry(|entry| entry.file_name() != ".git")
-            .build();
-        for result in walker {
+        for result in project_files(root, false) {
             match result {
                 Ok(entry) if entry.file_type().is_some_and(|kind| kind.is_file()) => {
                     if let Ok(relative) = entry.path().strip_prefix(root) {
