@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ArtStorm, editor::DEFAULT_BINDINGS};
 
-const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+pub(crate) const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const DEFAULT_TAB_WIDTH: usize = 4;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -224,7 +224,7 @@ fn valid_shortcut(key: &str, stroke: &Keystroke) -> bool {
                 || (named && name != "space") && stroke.modifiers.shift))
 }
 
-fn read_config<T: Default + for<'a> Deserialize<'a>>(path: &Path) -> Result<T> {
+pub(crate) fn read_config<T: Default + for<'a> Deserialize<'a>>(path: &Path) -> Result<T> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
@@ -325,6 +325,7 @@ impl ArtStorm {
     }
 
     pub(crate) fn reload_settings(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.update_run_configurations(None, window, cx);
         let root = self.root.clone();
         let generation = self.project_settings_generation;
         let task = cx

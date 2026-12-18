@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use editor_workspace::git::{self, Change, Diff};
 use gpui::{Context, Task, Window};
 
-use crate::ArtStorm;
+use crate::{ArtStorm, ui::BottomTool};
 
 #[derive(Default)]
 pub(crate) struct GitPanel {
@@ -17,17 +17,16 @@ pub(crate) struct GitPanel {
 }
 
 impl ArtStorm {
-    pub fn toggle_git(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.git.take().is_none() {
-            if self.root.is_none() {
-                self.report("Откройте рабочую папку Git", cx);
-                return;
-            }
-            self.show_diagnostics = false;
-            self.git = Some(GitPanel::default());
+    pub fn toggle_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.root.is_none() {
+            self.report("Откройте рабочую папку Git", cx);
+            return;
+        }
+        self.toggle_bottom_tool(BottomTool::Git, window, cx);
+        if self.bottom_tool == Some(BottomTool::Git) {
+            self.git.get_or_insert_with(GitPanel::default);
             self.refresh_git(window, cx);
         }
-        cx.notify();
     }
 
     pub fn refresh_git(&mut self, window: &Window, cx: &mut Context<Self>) {

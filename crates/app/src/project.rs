@@ -32,12 +32,25 @@ impl Picker {
 }
 
 pub(crate) enum FileTarget {
+    LineColumn {
+        line: usize,
+        column: usize,
+    },
     Definition(lsp::Location, lsp::Encoding),
     Reference(lsp::Reference, lsp::Encoding),
     Match {
         hit: search::TextMatch,
         query: String,
     },
+}
+
+pub(crate) fn node_package(root: &Path, directory: &Path) -> PathBuf {
+    directory
+        .ancestors()
+        .take_while(|path| path.starts_with(root))
+        .find(|path| path.join("package.json").is_file())
+        .unwrap_or(root)
+        .to_owned()
 }
 
 impl Buffer {
@@ -200,10 +213,18 @@ impl ArtStorm {
         if self.root.as_ref() != Some(&root) {
             self.project_settings = ProjectSettings::default();
             self.reset_terminals(window, cx);
+            self.tests = Default::default();
+            self.debugger = Default::default();
             for pane in &mut self.panes {
                 pane.open_generation += 1;
             }
             self.root = Some(root);
+            self.run_configurations = Default::default();
+            self.run_config_error = None;
+            self.run_config_task = None;
+            self.update_run_configurations(None, window, cx);
+            self.project_visible = true;
+            self.project_scroll = gpui::UniformListScrollHandle::new();
             self.tree_rows.clear();
             self.expanded.clear();
             self.index = None;
@@ -369,6 +390,16 @@ impl ArtStorm {
         let tab = self.buffer_mut(id).unwrap();
         let doc = &tab.file.document;
         let selection = match target {
+            FileTarget::LineColumn { line, column } => {
+                let line = line.saturating_sub(1).min(doc.line_count() - 1);
+                let start = doc.utf16_at(doc.line_start(line));
+                let limit = doc
+                    .line(line)
+                    .trim_end_matches(['\n', '\r'])
+                    .encode_utf16()
+                    .count();
+                Selection::caret(doc.byte_at_utf16(start + column.saturating_sub(1).min(limit)))
+            }
             FileTarget::Definition(target, encoding) => {
                 Selection::caret(encoding.byte(doc, target.position))
             }
@@ -656,6 +687,9 @@ impl ArtStorm {
                 match result {
                     Ok(SaveOutcome::Saved(saved)) => {
                         tab.file.mark_saved(saved);
+                        let run_config_saved = view.root.as_deref().is_some_and(|root| {
+                            tab.file.path == crate::run_config::RunConfigurations::path(root)
+                        });
                         let clean = !tab.file.dirty();
                         if let Some(uri) = &tab.uri
                             && let Some(session) = tab
@@ -673,6 +707,9 @@ impl ArtStorm {
                         view.report(message, cx);
                         view.checkpoint(id, window, cx);
                         view.refresh_git(window, cx);
+                        if run_config_saved {
+                            view.update_run_configurations(None, window, cx);
+                        }
                         clean
                     }
                     Ok(SaveOutcome::Conflict(_)) => unreachable!(),
@@ -697,7 +734,10 @@ impl ArtStorm {
         }
         if matches!(
             mode,
-            PickerMode::Files | PickerMode::Text | PickerMode::NpmScripts
+            PickerMode::Files
+                | PickerMode::Text
+                | PickerMode::NpmScripts
+                | PickerMode::RunConfigurations
         ) && self.root.is_none()
         {
             self.choose_path(true, window, cx);
@@ -746,6 +786,10 @@ impl ArtStorm {
         match mode {
             PickerMode::Symbols => self.load_symbols(window, cx),
             PickerMode::NpmScripts => self.load_npm_scripts(window, cx),
+            PickerMode::RunConfigurations => {
+                self.filter_run_configurations();
+                self.load_npm_scripts(window, cx);
+            }
             _ => self.search_picker(window, cx),
         }
         cx.notify();
@@ -804,6 +848,7 @@ impl ArtStorm {
             PickerMode::Commands => return self.search_commands(cx),
             PickerMode::Symbols => return picker.filter_symbols(),
             PickerMode::NpmScripts => return picker.filter_npm_scripts(),
+            PickerMode::RunConfigurations => return self.filter_run_configurations(),
             PickerMode::Rename => {
                 picker.rename_error = None;
                 return;
@@ -928,6 +973,24 @@ impl ArtStorm {
             }
             PickerResult::NpmScript(script) => {
                 self.run_npm_script(script, window, cx);
+                return;
+            }
+            PickerResult::RunConfiguration(config) => {
+                self.close_picker(window, cx);
+                self.update_run_configurations(
+                    Some(crate::run_config::Choice::Saved(config.name)),
+                    window,
+                    cx,
+                );
+                return;
+            }
+            PickerResult::NewRunConfiguration(config) => {
+                self.close_picker(window, cx);
+                self.update_run_configurations(
+                    Some(crate::run_config::Choice::Discovered(config)),
+                    window,
+                    cx,
+                );
                 return;
             }
             PickerResult::Reference(reference, encoding) => {

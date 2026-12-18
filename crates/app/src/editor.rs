@@ -73,6 +73,8 @@ pub(crate) struct EditorLayout {
     primary_line: usize,
     version: u64,
     tab_id: Option<u64>,
+    breakpoint_gutter: bool,
+    paused_line: Option<usize>,
 }
 
 struct Row {
@@ -85,6 +87,7 @@ struct Row {
     number: Option<ShapedLine>,
     fold: Option<FoldControl>,
     npm: Option<NpmControl>,
+    breakpoint: Option<bool>,
     selections: Vec<(Pixels, Pixels)>,
     carets: Vec<Pixels>,
     matches: Vec<(Pixels, Pixels, bool)>,
@@ -153,6 +156,19 @@ impl EditorLayout {
         let index = (local / f32::from(self.row_height)).floor().max(0.0) as usize;
         self.rows
             .get(index.saturating_sub(first).min(self.rows.len() - 1))
+    }
+
+    fn breakpoint_at(&self, point: Point<Pixels>) -> Option<usize> {
+        if !self.breakpoint_gutter
+            || !(self.bounds.left()..self.bounds.left() + px(17.)).contains(&point.x)
+        {
+            return None;
+        }
+        let row = self.row_at(point)?;
+        let top = self.origin(row).y;
+        (top..top + self.row_height)
+            .contains(&point.y)
+            .then_some(row.line + 1)
     }
 
     fn index_at(&self, point: Point<Pixels>) -> Option<usize> {
@@ -236,8 +252,11 @@ pub(crate) enum Command {
     ReplaceInFile,
     PreviousMatch,
     Format,
+    Project,
     Git,
     Terminal,
+    SelectRunConfiguration,
+    RunConfiguration,
     RunNpmScript,
     StopNpmScript,
     RestartNpmScript,
@@ -250,6 +269,12 @@ pub(crate) enum Command {
     RenameSymbol,
     Complete,
     Diagnostics,
+    Tests,
+    RunTests,
+    Debugger,
+    StartDebugger,
+    ToggleBreakpoint,
+    ContinueDebugger,
     Theme,
     Zoom(f32),
     ResetZoom,
@@ -391,8 +416,11 @@ commands! {
     FindInFile => ["ctrl-f"] => Command::FindInFile; "Поиск в текущем файле", File,
     ReplaceInFile => ["ctrl-h"] => Command::ReplaceInFile; "Поиск и замена в текущем файле", File,
     Format => ["ctrl-shift-i"] => Command::Format; "Форматировать файл", Formatting,
-    Git => ["ctrl-shift-g"] => Command::Git; "Переключить панель Git", Project,
+    Project => ["alt-1"] in "ArtStorm" => Command::Project; "Переключить панель проекта", Global,
+    Git => ["ctrl-shift-g"] in "ArtStorm" => Command::Git; "Переключить панель Git", Project,
     Terminal => ["ctrl-shift-j"] in "ArtStorm" => Command::Terminal; "Переключить встроенный терминал", Project,
+    SelectRunConfiguration => [] in "ArtStorm" => Command::SelectRunConfiguration; "Выбрать конфигурацию запуска", Project,
+    RunConfiguration => [] in "ArtStorm" => Command::RunConfiguration; "Запустить выбранную конфигурацию", Project,
     RunNpmScript => [] in "ArtStorm" => Command::RunNpmScript; "Запустить npm-скрипт", Project,
     StopNpmScript => [] in "ArtStorm" => Command::StopNpmScript; "Остановить npm-скрипт", RunningNpm,
     RestartNpmScript => [] in "ArtStorm" => Command::RestartNpmScript; "Запустить npm-скрипт снова", PreviousNpm,
@@ -409,7 +437,13 @@ commands! {
     NextPane => ["ctrl-f3"] => Command::NextPane; "Переключить область редактора", Split,
     MergePanes => ["ctrl-shift-f3"] => Command::MergePanes; "Объединить области редактора", Split,
     ToggleFold => ["ctrl-f4"] in "ArtStorm && EditorInput" => Command::ToggleFold; "Свернуть или развернуть блок", Folding,
-    Diagnostics => ["ctrl-shift-m"] => Command::Diagnostics; "Диагностика текущего файла", File,
+    Diagnostics => ["ctrl-shift-m"] in "ArtStorm" => Command::Diagnostics; "Диагностика текущего файла", File,
+    Tests => [] in "ArtStorm" => Command::Tests; "Переключить панель тестов", Project,
+    RunTests => [] in "ArtStorm" => Command::RunTests; "Запустить Vitest", Project,
+    Debugger => [] in "ArtStorm" => Command::Debugger; "Переключить панель отладки Node.js", Global,
+    StartDebugger => ["shift-f9"] in "ArtStorm" => Command::StartDebugger; "Отладить текущий файл в Node.js", File,
+    ToggleBreakpoint => ["ctrl-f8"] in "ArtStorm && EditorInput" => Command::ToggleBreakpoint; "Переключить точку останова", File,
+    ContinueDebugger => ["f9"] in "ArtStorm" => Command::ContinueDebugger; "Продолжить отладку Node.js", Global,
     Definition => ["f12"] => Command::Definition; "Перейти к определению", LanguageServer,
     FindReferences => ["shift-f12"] in "ArtStorm && EditorInput" => Command::FindReferences; "Найти использования символа", References,
     RenameSymbol => ["f2"] in "ArtStorm && EditorInput" => Command::RenameSymbol; "Переименовать символ", Rename,
@@ -788,8 +822,16 @@ impl ArtStorm {
             Command::ReplaceInFile => self.open_find(true, window, cx),
             Command::PreviousMatch => self.navigate_find(true, cx),
             Command::Format => self.request_formatting(window, cx),
+            Command::Project => {
+                self.project_visible = !self.project_visible;
+                cx.notify();
+            }
             Command::Git => self.toggle_git(window, cx),
             Command::Terminal => self.toggle_terminal(window, cx),
+            Command::SelectRunConfiguration => {
+                self.open_picker(PickerMode::RunConfigurations, window, cx)
+            }
+            Command::RunConfiguration => self.launch_run_configuration(window, cx),
             Command::RunNpmScript => self.open_picker(PickerMode::NpmScripts, window, cx),
             Command::StopNpmScript => self.stop_npm_script(cx),
             Command::RestartNpmScript => self.restart_npm_script(window, cx),
@@ -816,7 +858,23 @@ impl ArtStorm {
             | Command::Complete
             | Command::FindReferences
             | Command::RenameSymbol => {}
-            Command::Diagnostics => self.toggle_diagnostics(cx),
+            Command::Diagnostics => self.toggle_diagnostics(window, cx),
+            Command::Tests if self.root.is_some() => {
+                self.toggle_bottom_tool(crate::ui::BottomTool::Tests, window, cx);
+            }
+            Command::Tests => {}
+            Command::RunTests => self.run_tests(window, cx),
+            Command::Debugger => {
+                self.toggle_bottom_tool(crate::ui::BottomTool::Debugger, window, cx)
+            }
+            Command::StartDebugger => self.start_debugger(window, cx),
+            Command::ToggleBreakpoint => {
+                if let Some(tab) = self.tab() {
+                    let doc = &tab.file.document;
+                    self.toggle_breakpoint_at(doc.line_at(doc.selection().head) + 1, cx);
+                }
+            }
+            Command::ContinueDebugger => self.continue_debugger(cx),
             Command::Theme => self.toggle_theme(cx),
             Command::Zoom(amount) => self.zoom(amount, cx),
             Command::ResetZoom => self.zoom(14.0 - self.font_size, cx),
@@ -852,12 +910,8 @@ impl ArtStorm {
         cx.notify();
     }
 
-    pub fn toggle_diagnostics(&mut self, cx: &mut Context<Self>) {
-        self.show_diagnostics = !self.show_diagnostics;
-        if self.show_diagnostics {
-            self.git = None;
-        }
-        cx.notify();
+    pub fn toggle_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_bottom_tool(crate::ui::BottomTool::Diagnostics, window, cx);
     }
 
     fn block_at_caret(&self) -> Option<BlockRange> {
@@ -1100,6 +1154,9 @@ impl ArtStorm {
         let npm = (!context_click)
             .then(|| self.layout_for(surface)?.npm_at(event.position))
             .flatten();
+        let breakpoint = (!context_click)
+            .then(|| self.layout_for(surface)?.breakpoint_at(event.position))
+            .flatten();
         if shares_input
             && let Some(byte) = &mut byte
             && let Some(document) = self.input_mut()
@@ -1142,6 +1199,11 @@ impl ArtStorm {
                 self.pointer_select(byte, false, 1, cx);
             }
             self.open_input_menu(surface, event.position, byte, cx);
+            return;
+        }
+        if let Some(line) = breakpoint {
+            self.dragging = false;
+            self.toggle_breakpoint_at(line, cx);
             return;
         }
         if let Some(block) = fold {
@@ -1400,6 +1462,9 @@ impl ArtStorm {
             None
         };
         let buffer = selected.and_then(|id| self.buffers.iter().find(|tab| tab.id == id));
+        let debug_path = buffer
+            .map(|tab| tab.file.path.as_path())
+            .filter(|path| crate::debugger::supported(path));
         let encoding =
             buffer.map_or_else(lsp::Encoding::default, |tab| self.language_encoding(tab));
         let tab_width = buffer
@@ -1480,6 +1545,11 @@ impl ArtStorm {
         } else {
             let digits = document.line_count().to_string().len().max(3);
             px(digits as f32 * font_size * 0.65 + font_size + 22.0)
+                + if debug_path.is_some() {
+                    px(17.)
+                } else {
+                    px(0.)
+                }
         };
         let row_px = f32::from(row_height);
         let height = f32::from(bounds.size.height);
@@ -1518,6 +1588,8 @@ impl ArtStorm {
             primary_line: caret_line,
             version: document.version(),
             tab_id,
+            breakpoint_gutter: debug_path.is_some(),
+            paused_line: debug_path.and_then(|path| self.debugger.paused_line(path)),
         };
         let diagnostics = diagnostics
             .iter()
@@ -1623,6 +1695,7 @@ impl ArtStorm {
                 number,
                 fold,
                 npm,
+                breakpoint: debug_path.and_then(|path| self.debugger.marker(path, line + 1)),
                 selections: Vec::new(),
                 carets: Vec::new(),
                 matches: Vec::new(),
@@ -2091,6 +2164,20 @@ fn paint_layout(
 ) {
     for row in &layout.rows {
         let origin = layout.origin(row);
+        if let Some(verified) = row.breakpoint {
+            let dot = Bounds::new(
+                point(
+                    layout.bounds.left() + px(4.),
+                    origin.y + (layout.row_height - px(9.)) / 2.,
+                ),
+                size(px(9.), px(9.)),
+            );
+            window.paint_quad(fill(dot, theme.error).corner_radii(px(5.)));
+            if !verified {
+                let center = Bounds::new(dot.origin + point(px(2.), px(2.)), size(px(5.), px(5.)));
+                window.paint_quad(fill(center, theme.current_line).corner_radii(px(3.)));
+            }
+        }
         if let Some(number) = &row.number {
             let at = point(layout.fold_left - px(4.) - number.width, origin.y);
             let _ = number.paint(at, layout.row_height, TextAlign::Left, None, window, cx);
@@ -2119,12 +2206,20 @@ fn paint_layout(
     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
         for row in &layout.rows {
             let origin = layout.origin(row);
-            if row.line == layout.primary_line && layout.tab_id.is_some() {
+            let paused = Some(row.line + 1) == layout.paused_line;
+            if paused || (row.line == layout.primary_line && layout.tab_id.is_some()) {
                 let bounds = Bounds::new(
                     point(left, origin.y),
                     size(clip.size.width, layout.row_height),
                 );
-                window.paint_quad(fill(bounds, theme.current_line));
+                window.paint_quad(fill(
+                    bounds,
+                    if paused {
+                        theme.find_match
+                    } else {
+                        theme.current_line
+                    },
+                ));
             }
             for &(a, b) in &row.selections {
                 let bounds = Bounds::new(

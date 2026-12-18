@@ -260,14 +260,14 @@ fn run(
             );
             #[cfg(windows)]
             let mut command = {
-                let (prepared, command) = windows::NpmJob::prepare(script)?;
+                let (prepared, command) = windows::npm_command(script)?;
                 job = Some(prepared);
                 command
             };
             #[cfg(unix)]
             let mut command = {
                 let mut command = CommandBuilder::new("npm");
-                command.args(["run", "--", &script.name]);
+                command.args(script.npm_args());
                 command
             };
             command.cwd(&script.directory);
@@ -361,7 +361,7 @@ fn run(
         let result = (|| {
             #[cfg(windows)]
             if let Some(job) = &job {
-                job.start(child.as_ref())?;
+                job.start(child.as_raw_handle().context("дескриптор процесса npm")?)?;
             }
             screen.lock().unwrap().status = Status::Running;
             let _ = updates.try_send(());
@@ -522,7 +522,7 @@ server.listen(0, '127.0.0.1', () => {
         .unwrap();
         fs::write(
             package.join("check.cjs"),
-            "require('node:fs').writeFileSync('ran-here', 'ok'); console.log('BUILD_EXIT'); process.exitCode = 7;",
+            "require('node:fs').writeFileSync('ran-here', JSON.stringify(process.argv.slice(2))); console.log('BUILD_EXIT'); process.exitCode = 7;",
         )
         .unwrap();
         let (sender, _updates) = async_channel::bounded(1);
@@ -531,6 +531,7 @@ server.listen(0, '127.0.0.1', () => {
                 name: "build & check %done%".into(),
                 directory: package.clone(),
                 package: "nested app".into(),
+                args: vec!["--mode".into(), "с пробелом".into()],
             }),
             sender,
         )
@@ -548,7 +549,10 @@ server.listen(0, '127.0.0.1', () => {
             }
             None
         });
-        assert!(package.join("ran-here").is_file());
+        assert_eq!(
+            fs::read_to_string(package.join("ran-here")).unwrap(),
+            r#"["--mode","с пробелом"]"#
+        );
     }
 
     #[test]
@@ -580,6 +584,7 @@ server.listen(last.port, '127.0.0.1', () => {
                 name: "dev".into(),
                 directory: project.path().to_owned(),
                 package: ".".into(),
+                args: Vec::new(),
             }),
             sender,
         )

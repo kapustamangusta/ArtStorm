@@ -424,7 +424,7 @@ pub fn file_uri(path: &Path) -> Option<String> {
     Url::from_file_path(path).ok().map(|url| url.to_string())
 }
 
-fn uri_path(uri: &str) -> Option<PathBuf> {
+pub fn uri_path(uri: &str) -> Option<PathBuf> {
     Url::parse(uri).ok()?.to_file_path().ok()
 }
 

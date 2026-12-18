@@ -13,7 +13,7 @@ use crate::{
     ArtStorm,
     editor::{Command, code_font},
     npm::Script,
-    ui::{Palette, button},
+    ui::{BottomTool, Palette, button},
 };
 use session::{INITIAL_SIZE, Launch, Session, Status};
 
@@ -32,7 +32,7 @@ pub(crate) struct Terminal {
 
 impl ArtStorm {
     pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.terminal_visible {
+        if self.bottom_tool == Some(BottomTool::Terminal) {
             self.hide_terminal(window, cx);
         } else if self.terminal_tab == Tab::Npm {
             self.show_terminal_tab(Tab::Npm, window, cx);
@@ -123,7 +123,7 @@ impl ArtStorm {
     }
 
     fn active_terminal(&self) -> Option<&Entity<Terminal>> {
-        if !self.terminal_visible {
+        if self.bottom_tool != Some(BottomTool::Terminal) {
             return None;
         }
         match self.terminal_tab {
@@ -140,18 +140,15 @@ impl ArtStorm {
         if let Some(terminal) = terminal {
             let focus = terminal.read(cx).focus.clone();
             self.terminal_tab = tab;
-            self.terminal_visible = true;
+            self.bottom_tool = Some(BottomTool::Terminal);
             self.focus_terminal(&focus, window, cx);
         }
     }
 
     fn hide_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let focused = self.terminal_focused(window, cx);
-        self.terminal_visible = false;
-        if focused {
-            self.focus.focus(window, cx);
+        if self.bottom_tool == Some(BottomTool::Terminal) {
+            self.toggle_bottom_tool(BottomTool::Terminal, window, cx);
         }
-        cx.notify();
     }
 
     fn close_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {

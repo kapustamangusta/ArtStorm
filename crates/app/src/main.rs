@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod debugger;
 mod editor;
 mod find;
 mod fold;
@@ -8,15 +9,19 @@ mod menu;
 mod multicursor;
 mod npm;
 mod pane;
+#[cfg(windows)]
+mod process_job;
 mod project;
 mod quick_fix;
 mod recovery;
 mod refactor;
+mod run_config;
 mod settings;
 mod terminal;
 mod ui;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 mod update;
+mod vitest;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -96,6 +101,7 @@ enum PickerMode {
     Text,
     References(lsp::Encoding),
     NpmScripts,
+    RunConfigurations,
     Rename,
 }
 
@@ -106,6 +112,8 @@ enum PickerResult {
     Text(TextMatch),
     Reference(lsp::Reference, lsp::Encoding),
     NpmScript(npm::Script),
+    RunConfiguration(run_config::Configuration),
+    NewRunConfiguration(run_config::Configuration),
 }
 
 struct Suggestions {
@@ -129,11 +137,16 @@ struct ArtStorm {
     keymap: Keymap,
     keymap_error: Option<String>,
     settings_reload: Option<Task<()>>,
+    run_configurations: run_config::RunConfigurations,
+    run_config_error: Option<String>,
+    run_config_task: Option<Task<()>>,
     index: Option<Arc<FileIndex>>,
     root_generation: u64,
     tree: Folder,
     tree_rows: Vec<TreeRow>,
     expanded: HashSet<PathBuf>,
+    project_visible: bool,
+    project_scroll: gpui::UniformListScrollHandle,
     picker: Option<Picker>,
     context_menu: Option<menu::ContextMenu>,
     find: Option<FindBar>,
@@ -141,7 +154,9 @@ struct ArtStorm {
     terminal: Option<gpui::Entity<terminal::Terminal>>,
     npm_terminal: Option<gpui::Entity<terminal::Terminal>>,
     terminal_tab: terminal::Tab,
-    terminal_visible: bool,
+    bottom_tool: Option<ui::BottomTool>,
+    tests: vitest::TestPanel,
+    debugger: debugger::Debugger,
     suggestions: Option<Suggestions>,
     languages: HashMap<ServerKey, LanguageSession>,
     lsp_generation: u64,
@@ -150,7 +165,6 @@ struct ArtStorm {
     active_fix: Option<quick_fix::ActiveFix>,
     recovery: recovery::Recovery,
     message: String,
-    show_diagnostics: bool,
     closing: bool,
     dark: bool,
     font_size: f32,
@@ -178,11 +192,16 @@ impl ArtStorm {
             keymap,
             keymap_error,
             settings_reload: None,
+            run_configurations: run_config::RunConfigurations::default(),
+            run_config_error: None,
+            run_config_task: None,
             index: None,
             root_generation: 0,
             tree: Folder::default(),
             tree_rows: Vec::new(),
             expanded: HashSet::new(),
+            project_visible: true,
+            project_scroll: gpui::UniformListScrollHandle::new(),
             picker: None,
             context_menu: None,
             find: None,
@@ -190,7 +209,9 @@ impl ArtStorm {
             terminal: None,
             npm_terminal: None,
             terminal_tab: terminal::Tab::Shell,
-            terminal_visible: false,
+            bottom_tool: None,
+            tests: vitest::TestPanel::default(),
+            debugger: debugger::Debugger::default(),
             suggestions: None,
             languages: HashMap::new(),
             lsp_generation: 0,
@@ -199,7 +220,6 @@ impl ArtStorm {
             active_fix: None,
             recovery: recovery::Recovery::default(),
             message: String::new(),
-            show_diagnostics: false,
             closing: false,
             dark: true,
             font_size: 14.0,

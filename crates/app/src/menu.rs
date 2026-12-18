@@ -440,8 +440,15 @@ impl ArtStorm {
                 self.menu_commands(
                     &[
                         Terminal,
+                        Project,
                         Git,
                         Diagnostics,
+                        Tests,
+                        RunTests,
+                        Debugger,
+                        StartDebugger,
+                        SelectRunConfiguration,
+                        RunNpmScript,
                         Theme,
                         Zoom(1.0),
                         Zoom(-1.0),
@@ -532,6 +539,10 @@ impl ArtStorm {
             MenuItem::new(
                 if matches!(result, PickerResult::Command(_)) {
                     "Выполнить команду"
+                } else if matches!(result, PickerResult::RunConfiguration(_)) {
+                    "Выбрать конфигурацию"
+                } else if matches!(result, PickerResult::NewRunConfiguration(_)) {
+                    "Сохранить и выбрать конфигурацию"
                 } else {
                     "Перейти к результату"
                 },

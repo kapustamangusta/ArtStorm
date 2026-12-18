@@ -3,7 +3,7 @@ use std::path::Path;
 use editor_language::{HighlightKind, SymbolKind};
 use gpui::{
     Context, Div, FontWeight, Hsla, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent,
-    PromptLevel, Render, Stateful, Window, div, img, prelude::*, px, rgb, uniform_list,
+    PromptLevel, Render, Stateful, Window, div, img, prelude::*, px, relative, rgb, uniform_list,
 };
 
 use crate::{
@@ -14,6 +14,15 @@ use crate::{
     pane::{Pane, SplitDirection},
     project::basename,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BottomTool {
+    Git,
+    Terminal,
+    Diagnostics,
+    Tests,
+    Debugger,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
@@ -39,21 +48,21 @@ impl Palette {
     pub fn new(dark: bool) -> Self {
         let choose = |night, day| rgb(if dark { night } else { day }).into();
         Self {
-            text: choose(0xdce5e5, 0x223532),
-            muted: choose(0x91a2a4, 0x536863),
-            accent: choose(0x75e0ba, 0x08674f),
+            text: choose(0xe1e6f4, 0x25283e),
+            muted: choose(0xa5aec8, 0x555e7d),
+            accent: choose(0xc3b7ff, 0x5c3cbc),
             error: choose(0xff8f87, 0xaa2d2b),
             warning: choose(0xf5bc78, 0x87561f),
-            current_line: choose(0x1a252a, 0xe8f0eb),
-            selection: choose(0x32574f, 0xc9e1d6),
+            current_line: choose(0x1d2539, 0xeeeffa),
+            selection: choose(0x37345d, 0xe7dfff),
             find_match: choose(0x4e3f2a, 0xf6e9bf),
             find_current: choose(0x75532d, 0xf3d38c),
-            editor: choose(0x151e22, 0xfafbf7),
-            toolbar: choose(0x1d282d, 0xe9efea),
-            sidebar: choose(0x1a2429, 0xf0f3ee),
-            panel: choose(0x222f34, 0xffffff),
-            border: choose(0x354549, 0xcbd9d1),
-            hover: choose(0x2b3b40, 0xe0eae3),
+            editor: choose(0x151b2a, 0xfcfcff),
+            toolbar: choose(0x21283d, 0xeaebf6),
+            sidebar: choose(0x1b2234, 0xf4f4fb),
+            panel: choose(0x262e45, 0xffffff),
+            border: choose(0x37415a, 0xcdd1e5),
+            hover: choose(0x2c3550, 0xe3e6f6),
             dark,
         }
     }
@@ -88,7 +97,7 @@ impl Render for ArtStorm {
             .flex_col()
             .size_full()
             .overflow_hidden()
-            .bg(theme.editor)
+            .bg(theme.toolbar)
             .text_color(theme.text)
             .text_size(px(13.))
             .font_family(if cfg!(windows) {
@@ -105,8 +114,23 @@ impl Render for ArtStorm {
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(self.sidebar(theme, cx))
-                    .child(self.main_panel(theme, cx)),
+                    .pr_2()
+                    .child(self.tool_rail(theme, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.editor)
+                            .when(self.project_visible, |body| {
+                                body.child(self.sidebar(theme, cx))
+                            })
+                            .child(self.main_panel(theme, cx)),
+                    ),
             )
             .child(self.status(theme, cx))
             .when_some(self.picker.as_ref(), |root, _| {
@@ -118,123 +142,236 @@ impl Render for ArtStorm {
 
 impl ArtStorm {
     fn toolbar(&self, theme: Palette, cx: &mut Context<Self>) -> Div {
+        let project = self
+            .root
+            .as_deref()
+            .map_or_else(|| "Открыть проект".to_owned(), basename);
         div()
             .flex()
             .items_center()
-            .justify_between()
             .gap_2()
             .px_3()
-            .h(px(48.))
+            .h(px(46.))
             .flex_none()
-            .bg(theme.toolbar)
-            .border_b_1()
-            .border_color(theme.border)
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|view, event: &MouseDownEvent, _, cx| {
                     view.open_workspace_menu(event.position, cx)
                 }),
             )
+            .child(img(self.icon.clone()).size(px(23.)).flex_none())
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
+                button("workspace-menu", "Меню", "", theme).on_click(cx.listener(
+                    |view, event: &gpui::ClickEvent, _, cx| {
+                        view.open_workspace_menu(gpui::point(event.position().x, px(46.)), cx);
+                    },
+                )),
+            )
+            .child(div().w(px(1.)).h(px(18.)).flex_none().bg(theme.border))
+            .child(
+                button("open-project", "", "", theme)
+                    .flex_1()
                     .min_w_0()
-                    .overflow_hidden()
-                    .child(img(self.icon.clone()).size(px(32.)).flex_none())
+                    .max_w(px(280.))
                     .child(
-                        button("workspace-menu", "Меню", "", theme).on_click(cx.listener(
-                            |view, event: &gpui::ClickEvent, _, cx| {
-                                view.open_workspace_menu(
-                                    gpui::point(event.position().x, px(48.)),
-                                    cx,
-                                );
-                            },
-                        )),
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(project),
                     )
-                    .child(div().w(px(1.)).h(px(20.)).bg(theme.border))
-                    .child(
-                        button(
-                            "open-folder",
-                            "Папка",
-                            &self.shortcut(Command::OpenFolder),
-                            theme,
-                        )
-                        .on_click(
-                            cx.listener(|view, _, window, cx| view.choose_path(true, window, cx)),
-                        ),
+                    .child(div().flex_none().text_color(theme.muted).child("▾"))
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.command(Command::OpenFolder, window, cx)
+                    })),
+            )
+            .child(div().flex_1().min_w_0())
+            .when(self.root.is_some(), |bar| {
+                bar.child(self.run_toolbar(theme, cx)).child(
+                    button("quick-open", "Найти файл", "", theme).on_click(
+                        cx.listener(|view, _, window, cx| {
+                            view.command(Command::Picker, window, cx)
+                        }),
+                    ),
+                )
+            })
+            .child(button("commands", "Команды", "", theme).on_click(
+                cx.listener(|view, _, window, cx| {
+                    view.command(Command::CommandPalette, window, cx)
+                }),
+            ))
+    }
+
+    fn run_toolbar(&self, theme: Palette, cx: &mut Context<Self>) -> Div {
+        let label = self
+            .run_configurations
+            .current()
+            .map_or("Конфигурации", |config| config.name.as_str());
+        div()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .gap_1()
+            .child(
+                button("run-configuration", "", "", theme)
+                    .flex_shrink_1()
+                    .min_w_0()
+                    .max_w(px(174.))
+                    .bg(theme.selection)
+                    .text_color(theme.accent)
+                    .aria_label(format!("Конфигурация запуска · {label}"))
+                    .child(div().truncate().child(label.to_owned()))
+                    .child(div().flex_none().child("▾"))
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.command(Command::SelectRunConfiguration, window, cx)
+                    })),
+            )
+            .child(
+                run_button(
+                    "run-start",
+                    "▶",
+                    "Запустить выбранную конфигурацию",
+                    self.run_config_task.is_none(),
+                    theme,
+                )
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.command(Command::RunConfiguration, window, cx)
+                })),
+            )
+            .child(
+                run_button(
+                    "run-stop",
+                    "■",
+                    "Остановить текущий npm-скрипт",
+                    self.npm_script_running(cx),
+                    theme,
+                )
+                .on_click(cx.listener(|view, _, window, cx| {
+                    if view.npm_script_running(cx) {
+                        view.command(Command::StopNpmScript, window, cx);
+                    }
+                })),
+            )
+            .child(
+                run_button(
+                    "run-restart",
+                    "↻",
+                    "Повторить последний npm-запуск",
+                    self.npm_terminal.is_some(),
+                    theme,
+                )
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.command(Command::RestartNpmScript, window, cx)
+                })),
+            )
+    }
+
+    fn tool_rail(&self, theme: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let problems = self.tab().map_or(0, |tab| tab.diagnostics.len());
+        let diagnostics_label = if problems == 0 {
+            "Проблемы".to_owned()
+        } else {
+            format!("Проблемы {problems}")
+        };
+        div()
+            .id("tool-rail")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_1()
+            .w(px(84.))
+            .flex_none()
+            .overflow_y_scroll()
+            .child(
+                tool_button("project-tool", "▣", "Проект", self.project_visible, theme).on_click(
+                    cx.listener(|view, _, window, cx| view.command(Command::Project, window, cx)),
+                ),
+            )
+            .child(div().flex_1().min_h_0())
+            .when(self.root.is_some(), |rail| {
+                rail.child(
+                    tool_button(
+                        "git-tool",
+                        "⑂",
+                        "Git",
+                        self.bottom_tool == Some(BottomTool::Git),
+                        theme,
                     )
-                    .child(
-                        button(
-                            "open-file",
-                            "Файл",
-                            &self.shortcut(Command::OpenFile),
-                            theme,
-                        )
-                        .on_click(
-                            cx.listener(|view, _, window, cx| view.choose_path(false, window, cx)),
-                        ),
+                    .on_click(
+                        cx.listener(|view, _, window, cx| view.command(Command::Git, window, cx)),
+                    ),
+                )
+                .child(
+                    tool_button(
+                        "tests-tool",
+                        "✓",
+                        "Тесты",
+                        self.bottom_tool == Some(BottomTool::Tests),
+                        theme,
                     )
-                    .child(
-                        button(
-                            "quick-open",
-                            "Найти файл",
-                            &self.shortcut(Command::Picker),
+                    .on_click(
+                        cx.listener(|view, _, window, cx| view.command(Command::Tests, window, cx)),
+                    ),
+                )
+            })
+            .when(
+                self.tab().is_some() || self.bottom_tool == Some(BottomTool::Diagnostics),
+                |rail| {
+                    rail.child(
+                        tool_button(
+                            "problems-tool",
+                            "!",
+                            &diagnostics_label,
+                            self.bottom_tool == Some(BottomTool::Diagnostics),
                             theme,
                         )
                         .on_click(cx.listener(|view, _, window, cx| {
-                            view.open_picker(PickerMode::Files, window, cx)
+                            view.command(Command::Diagnostics, window, cx)
                         })),
                     )
-                    .child(
-                        button("search-text", "Поиск по тексту", "", theme).on_click(cx.listener(
-                            |view, _, window, cx| view.open_picker(PickerMode::Text, window, cx),
-                        )),
-                    )
-                    .child(
-                        button("save", "Сохранить", &self.shortcut(Command::Save), theme).on_click(
-                            cx.listener(|view, _, window, cx| view.save_active(window, cx)),
-                        ),
-                    ),
+                },
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .flex_none()
-                    .child(if self.panes.len() == 1 {
-                        button("split-editor", "Разделить", "", theme).on_click(cx.listener(
-                            |view, _, window, cx| view.split(SplitDirection::Right, window, cx),
-                        ))
-                    } else {
-                        button("merge-editors", "Объединить", "", theme).on_click(
-                            cx.listener(|view, _, window, cx| view.merge_panes(window, cx)),
-                        )
-                    })
-                    .child(
-                        button("smaller", "A−", "", theme)
-                            .on_click(cx.listener(|view, _, _, cx| view.zoom(-1.0, cx))),
+            .when(self.root.is_some() || self.tab().is_some(), |rail| {
+                rail.child(
+                    tool_button(
+                        "debug-tool",
+                        "●",
+                        "Отладка",
+                        self.bottom_tool == Some(BottomTool::Debugger),
+                        theme,
                     )
-                    .child(
-                        button("larger", "A+", "", theme)
-                            .on_click(cx.listener(|view, _, _, cx| view.zoom(1.0, cx))),
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.command(Command::Debugger, window, cx)
+                    })),
+                )
+            })
+            .when(self.root.is_some() || self.npm_terminal.is_some(), |rail| {
+                rail.child(
+                    tool_button(
+                        "terminal-tool",
+                        ">_",
+                        "Терминал",
+                        self.bottom_tool == Some(BottomTool::Terminal),
+                        theme,
                     )
-                    .child(
-                        button(
-                            "theme",
-                            if self.dark {
-                                "Светлая тема"
-                            } else {
-                                "Тёмная тема"
-                            },
-                            "",
-                            theme,
-                        )
-                        .on_click(cx.listener(|view, _, _, cx| view.toggle_theme(cx))),
-                    ),
-            )
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.command(Command::Terminal, window, cx)
+                    })),
+                )
+            })
+    }
+
+    pub(crate) fn toggle_bottom_tool(
+        &mut self,
+        tool: BottomTool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let terminal_focused = self.terminal_focused(window, cx);
+        self.bottom_tool = (self.bottom_tool != Some(tool)).then_some(tool);
+        if terminal_focused {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
     }
 
     fn sidebar(&self, theme: Palette, cx: &mut Context<Self>) -> Div {
@@ -254,7 +391,7 @@ impl ArtStorm {
                     let icon = if row.directory {
                         if expanded { "▾" } else { "▸" }
                     } else {
-                        "·"
+                        ""
                     };
                     let name = basename(&row.path);
                     let entity = entity.clone();
@@ -267,8 +404,8 @@ impl ArtStorm {
                             .items_center()
                             .gap_2()
                             .w_full()
-                            .h(px(26.))
-                            .pl(px(12.0 + row.depth.min(10) as f32 * 13.))
+                            .h(px(24.))
+                            .pl(px(9.0 + row.depth.min(10) as f32 * 13.))
                             .pr_2()
                             .cursor_pointer()
                             .text_color(if active { theme.accent } else { theme.text })
@@ -281,6 +418,18 @@ impl ArtStorm {
                                     .text_color(theme.muted)
                                     .child(icon),
                             )
+                            .child(if row.directory {
+                                div().flex_none().w(px(20.)).child(
+                                    div()
+                                        .w(px(14.))
+                                        .h(px(10.))
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(theme.muted),
+                                )
+                            } else {
+                                file_marker(&row.path, theme)
+                            })
                             .child(div().truncate().child(name))
                             .on_mouse_down(MouseButton::Right, move |event, _, cx| {
                                 cx.stop_propagation();
@@ -303,15 +452,14 @@ impl ArtStorm {
         })
         .flex_1()
         .min_h_0()
-        .w_full();
-        let title = self
-            .root
-            .as_deref()
-            .map_or_else(|| "Рабочая папка".to_owned(), basename);
+        .w_full()
+        .track_scroll(&self.project_scroll);
         div()
             .flex()
             .flex_col()
-            .w(px(226.))
+            .w(relative(0.26))
+            .min_w(px(168.))
+            .max_w(px(272.))
             .flex_none()
             .h_full()
             .bg(theme.sidebar)
@@ -330,22 +478,42 @@ impl ArtStorm {
                     .justify_between()
                     .gap_1()
                     .px_3()
-                    .h(px(39.))
+                    .h(px(36.))
                     .flex_none()
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
+                            .child("Проект"),
                     )
                     .when(self.root.is_some(), |element| {
-                        element.child(button("refresh", "↻", "", theme).on_click(
-                            cx.listener(|view, _, window, cx| view.refresh_index(window, cx)),
-                        ))
-                    }),
+                        element.child(button("refresh", "↻", "", theme).on_click(cx.listener(
+                            |view, _, window, cx| view.command(Command::Index, window, cx),
+                        )))
+                    })
+                    .child(button("hide-project", "−", "", theme).on_click(cx.listener(
+                        |view, _, window, cx| view.command(Command::Project, window, cx),
+                    ))),
             )
+            .when_some(self.root.as_deref(), |element, root| {
+                element.child(
+                    div()
+                        .mx_2()
+                        .mt_2()
+                        .mb_1()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(theme.panel)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .truncate()
+                        .child(basename(root)),
+                )
+            })
             .when(self.tree_rows.is_empty(), |element| {
                 let text = if self.root.is_none() {
                     "Папка не открыта"
@@ -375,7 +543,7 @@ impl ArtStorm {
             }
             editors = editors.child(self.editor_pane(pane, theme, cx));
         }
-        let mut main = div()
+        div()
             .flex()
             .flex_col()
             .flex_1()
@@ -385,13 +553,15 @@ impl ArtStorm {
             .when_some(self.find.as_ref(), |panel, find| {
                 panel.child(self.find_panel(find, theme, cx))
             })
-            .child(editors);
-        if self.git.is_some() {
-            main = main.child(self.git_panel(theme, cx));
-        } else if self.show_diagnostics {
-            main = main.child(self.diagnostics_panel(theme, cx));
-        }
-        main.children(self.terminal_panel(theme, cx))
+            .child(editors)
+            .children(match self.bottom_tool {
+                Some(BottomTool::Git) => Some(self.git_panel(theme, cx)),
+                Some(BottomTool::Diagnostics) => Some(self.diagnostics_panel(theme, cx)),
+                Some(BottomTool::Terminal) => self.terminal_panel(theme, cx),
+                Some(BottomTool::Tests) => Some(self.tests_panel(theme, cx)),
+                Some(BottomTool::Debugger) => Some(self.debugger_panel(theme, cx)),
+                None => None,
+            })
     }
 
     fn editor_pane(&self, pane: &Pane, theme: Palette, cx: &mut Context<Self>) -> Div {
@@ -411,16 +581,16 @@ impl ArtStorm {
                     .h_full()
                     .px_3()
                     .flex_none()
-                    .border_r_1()
                     .border_b_2()
                     .border_color(if active && focused {
                         theme.accent
                     } else if active {
                         theme.muted
                     } else {
-                        theme.border
+                        theme.toolbar
                     })
                     .text_color(if active { theme.text } else { theme.muted })
+                    .rounded_t_sm()
                     .bg(if active { theme.editor } else { theme.toolbar })
                     .cursor_pointer()
                     .hover(move |style| style.bg(theme.hover))
@@ -434,7 +604,8 @@ impl ArtStorm {
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.select_tab(pane_id, id, window, cx);
                     }))
-                    .child(div().max_w(px(182.)).truncate().child(title))
+                    .child(file_marker(&tab.file.path, theme))
+                    .child(div().max_w(px(174.)).truncate().child(title))
                     .when(tab.file.dirty(), |element| {
                         element.child(div().text_color(theme.accent).child("●"))
                     })
@@ -457,12 +628,13 @@ impl ArtStorm {
             .id(("tabs", pane_id))
             .flex()
             .items_center()
-            .h(px(39.))
-            .w_full()
-            .flex_none()
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .px_1()
+            .pt_1()
             .overflow_x_scroll()
-            .bg(theme.toolbar)
-            .border_b_1()
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {
@@ -470,6 +642,24 @@ impl ArtStorm {
                     view.open_workspace_menu(event.position, cx);
                 }),
             )
+            .children(tabs);
+        let (layout_id, layout_label, layout_command) = if self.panes.len() == 1 {
+            (
+                "split-editor",
+                "Разделить",
+                Command::Split(SplitDirection::Right),
+            )
+        } else {
+            ("merge-editors", "Объединить", Command::MergePanes)
+        };
+        let header = div()
+            .flex()
+            .items_center()
+            .h(px(36.))
+            .pr_1()
+            .flex_none()
+            .bg(theme.toolbar)
+            .border_b_1()
             .border_color(
                 if focused && pane.selected.is_none() && self.panes.len() > 1 {
                     theme.accent
@@ -477,7 +667,17 @@ impl ArtStorm {
                     theme.border
                 },
             )
-            .children(tabs);
+            .child(strip)
+            .child(
+                button(layout_id, layout_label, "", theme).on_click(cx.listener(
+                    move |view, _, window, cx| {
+                        if view.active_pane != pane_id {
+                            view.focus_pane(pane_id, window, cx);
+                        }
+                        view.command(layout_command, window, cx);
+                    },
+                )),
+            );
         let mut main = div()
             .flex()
             .flex_col()
@@ -485,7 +685,7 @@ impl ArtStorm {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .child(strip);
+            .child(header);
         if pane.selected.is_some() {
             main = main.child(
                 div()
@@ -676,9 +876,27 @@ impl ArtStorm {
             let caret = doc.selection().head;
             let line = doc.line_at(caret);
             let column = doc.utf16_at(caret) - doc.utf16_at(doc.line_start(line));
-            format!("Стр. {}, стлб. {}   ·   UTF-8", line + 1, column + 1)
+            format!("{}:{}     UTF-8", line + 1, column + 1)
         });
-        let problems = self.tab().map_or(0, |tab| tab.diagnostics.len());
+        let trail = self.tab().map(|tab| {
+            let path = &tab.file.path;
+            if let Some((root, relative)) = self.root.as_deref().and_then(|root| {
+                path.strip_prefix(root)
+                    .ok()
+                    .map(|relative| (root, relative))
+            }) {
+                std::iter::once(basename(root))
+                    .chain(
+                        relative
+                            .iter()
+                            .map(|part| part.to_string_lossy().into_owned()),
+                    )
+                    .collect::<Vec<_>>()
+                    .join("  ›  ")
+            } else {
+                path.display().to_string()
+            }
+        });
         let text = if self.message.is_empty() {
             self.tab()
                 .and_then(|tab| self.language_session(tab))
@@ -693,10 +911,7 @@ impl ArtStorm {
             .gap_3()
             .px_3()
             .flex_none()
-            .h(px(29.))
-            .bg(theme.toolbar)
-            .border_t_1()
-            .border_color(theme.border)
+            .h(px(28.))
             .text_color(theme.muted)
             .text_size(px(12.))
             .on_mouse_down(
@@ -711,7 +926,17 @@ impl ArtStorm {
                     view.show_context_menu(event.position, vec![info, status], cx);
                 }),
             )
-            .child(div().truncate().min_w_0().child(text.to_owned()))
+            .when_some(trail, |bar, path| {
+                bar.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.text)
+                        .child(path),
+                )
+            })
+            .child(div().flex_1().truncate().min_w_0().child(text.to_owned()))
             .child(
                 div()
                     .flex()
@@ -766,25 +991,6 @@ impl ArtStorm {
                                 })),
                         )
                     })
-                    .when(self.root.is_some() || self.npm_terminal.is_some(), |bar| {
-                        bar.child(button("terminal", "Терминал", "", theme).on_click(
-                            cx.listener(|view, _, window, cx| view.toggle_terminal(window, cx)),
-                        ))
-                    })
-                    .child(
-                        button("toggle-git", "Git", "", theme).on_click(
-                            cx.listener(|view, _, window, cx| view.toggle_git(window, cx)),
-                        ),
-                    )
-                    .child(
-                        button(
-                            "diagnostics",
-                            &format!("Диагностика  {problems}"),
-                            "",
-                            theme,
-                        )
-                        .on_click(cx.listener(|view, _, _, cx| view.toggle_diagnostics(cx))),
-                    )
                     .when_some(location, |element, location| element.child(location)),
             )
     }
@@ -799,6 +1005,7 @@ impl ArtStorm {
             PickerMode::Symbols => "Перейти к символу в текущем файле".to_owned(),
             PickerMode::Text => "Поиск по тексту в проекте".to_owned(),
             PickerMode::NpmScripts => "Запустить npm-скрипт".to_owned(),
+            PickerMode::RunConfigurations => "Конфигурации запуска".to_owned(),
             PickerMode::References(_) => {
                 format!("Использования символа ({})", picker.references.len())
             }
@@ -827,6 +1034,13 @@ impl ArtStorm {
                         PickerResult::NpmScript(script) => {
                             (script.name.clone(), script.package.clone())
                         }
+                        PickerResult::RunConfiguration(config) => {
+                            (config.name.clone(), config.detail())
+                        }
+                        PickerResult::NewRunConfiguration(config) => (
+                            config.name.clone(),
+                            format!("Сохранить · {}", config.detail()),
+                        ),
                         PickerResult::File(path) => (
                             basename(path),
                             path.parent()
@@ -1024,7 +1238,10 @@ impl ArtStorm {
                                     }
                                 } else if matches!(picker.mode, PickerMode::References(_)) {
                                     "Нет совпадений"
-                                } else if picker.mode == PickerMode::NpmScripts {
+                                } else if matches!(
+                                    picker.mode,
+                                    PickerMode::NpmScripts | PickerMode::RunConfigurations
+                                ) {
                                     if picker.task.is_some() {
                                         "Поиск npm-скриптов…"
                                     } else if picker.npm_scripts.is_empty() {
@@ -1059,6 +1276,20 @@ impl ArtStorm {
                                         .child(message.to_owned()),
                                 )
                             })
+                            .when_some(
+                                self.run_config_error
+                                    .as_ref()
+                                    .filter(|_| picker.mode == PickerMode::RunConfigurations),
+                                |panel, error| {
+                                    panel.child(
+                                        div()
+                                            .px_3()
+                                            .py_1()
+                                            .text_color(theme.error)
+                                            .child(error.clone()),
+                                    )
+                                },
+                            )
                             .when(picker.npm_scripts.unreadable > 0, |element| {
                                 element.child(div().px_3().py_1().text_color(theme.muted).child(
                                     format!(
@@ -1186,7 +1417,7 @@ impl ArtStorm {
         div()
             .flex()
             .flex_col()
-            .h(px(235.))
+            .h(relative(0.35))
             .flex_shrink_0()
             .border_t_1()
             .border_color(theme.border)
@@ -1417,18 +1648,18 @@ impl ArtStorm {
             .flex()
             .flex_col()
             .flex_none()
-            .h(px(150.))
+            .h(relative(0.35))
             .bg(theme.sidebar)
             .border_t_1()
             .border_color(theme.border)
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|view, event: &MouseDownEvent, _, cx| {
-                    let close =
-                        MenuItem::new("Закрыть диагностику", |view, _, cx| {
-                            view.toggle_diagnostics(cx)
-                        })
-                        .shortcut(view.shortcut(Command::Diagnostics));
+                    let close = MenuItem::new(
+                        "Закрыть диагностику",
+                        |view, window, cx| view.toggle_diagnostics(window, cx),
+                    )
+                    .shortcut(view.shortcut(Command::Diagnostics));
                     view.show_context_menu(event.position, vec![vec![close]], cx);
                 }),
             )
@@ -1443,10 +1674,9 @@ impl ArtStorm {
                     .border_b_1()
                     .border_color(theme.border)
                     .child("Диагностика открытого файла")
-                    .child(
-                        button("hide-diagnostics", "×", "", theme)
-                            .on_click(cx.listener(|view, _, _, cx| view.toggle_diagnostics(cx))),
-                    ),
+                    .child(button("hide-diagnostics", "×", "", theme).on_click(
+                        cx.listener(|view, _, window, cx| view.toggle_diagnostics(window, cx)),
+                    )),
             )
             .child(
                 div()
@@ -1513,6 +1743,90 @@ impl ArtStorm {
     }
 }
 
+struct RunTooltip(&'static str, Palette);
+
+impl Render for RunTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(self.1.border)
+            .bg(self.1.panel)
+            .text_color(self.1.text)
+            .child(self.0)
+    }
+}
+
+fn run_button(
+    id: &'static str,
+    icon: &'static str,
+    label: &'static str,
+    enabled: bool,
+    theme: Palette,
+) -> Stateful<Div> {
+    button(id, icon, "", theme)
+        .w(px(26.))
+        .justify_center()
+        .px_0()
+        .text_size(px(15.))
+        .aria_label(label)
+        .when(!enabled, |button| button.opacity(0.45).cursor_default())
+        .tooltip(move |_, cx| cx.new(|_| RunTooltip(label, theme)).into())
+}
+
+fn tool_button(
+    id: &'static str,
+    icon: &'static str,
+    label: &str,
+    active: bool,
+    theme: Palette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .h(px(45.))
+        .flex_none()
+        .rounded_md()
+        .cursor_pointer()
+        .text_color(if active { theme.accent } else { theme.muted })
+        .when(active, |button| button.bg(theme.selection))
+        .hover(move |style| style.bg(theme.hover).text_color(theme.text))
+        .child(div().text_size(px(16.)).child(icon))
+        .child(div().text_size(px(11.)).child(label.to_owned()))
+}
+
+fn file_marker(path: &Path, theme: Palette) -> Div {
+    let (label, color) = match path.extension().and_then(|ext| ext.to_str()) {
+        Some("ts" | "mts" | "cts" | "tsx") => ("TS", theme.syntax(HighlightKind::Function)),
+        Some("js" | "mjs" | "cjs" | "jsx") => ("JS", theme.warning),
+        Some("rs") => ("Rs", theme.warning),
+        Some("py" | "pyi" | "pyw") => ("Py", theme.syntax(HighlightKind::Type)),
+        Some("css" | "scss") => ("#", theme.syntax(HighlightKind::Keyword)),
+        Some("html" | "htm") => ("<>", theme.syntax(HighlightKind::String)),
+        Some("json" | "toml" | "yaml" | "yml") => ("{}", theme.syntax(HighlightKind::Constant)),
+        Some("md") => ("M", theme.muted),
+        _ => ("◇", theme.muted),
+    };
+    div()
+        .flex()
+        .justify_center()
+        .items_center()
+        .w(px(20.))
+        .h(px(18.))
+        .flex_none()
+        .rounded_sm()
+        .bg(theme.panel)
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(color)
+        .child(label)
+}
+
 pub(crate) fn button(
     id: &'static str,
     label: &str,
@@ -1531,7 +1845,7 @@ pub(crate) fn button(
         .cursor_pointer()
         .text_color(theme.text)
         .hover(move |style| style.bg(theme.hover))
-        .child(label.to_owned())
+        .when(!label.is_empty(), |element| element.child(label.to_owned()))
         .when(!shortcut.is_empty(), |element| {
             element.child(
                 div()

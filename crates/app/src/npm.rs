@@ -18,6 +18,15 @@ pub(crate) struct Script {
     pub name: String,
     pub directory: PathBuf,
     pub package: String,
+    pub args: Vec<String>,
+}
+
+impl Script {
+    pub fn npm_args(&self) -> impl Iterator<Item = &str> {
+        ["run", "--", self.name.as_str()]
+            .into_iter()
+            .chain(self.args.iter().map(String::as_str))
+    }
 }
 
 fn valid_script_name(name: &str) -> bool {
@@ -37,7 +46,7 @@ fn package_path(directory: &Path, root: Option<&Path>) -> String {
 
 #[derive(Default)]
 pub(crate) struct Scripts {
-    entries: Vec<Script>,
+    pub(crate) entries: Vec<Script>,
     pub unreadable: usize,
 }
 
@@ -74,6 +83,7 @@ impl Scripts {
                         name: name.clone(),
                         directory: directory.to_owned(),
                         package: package.clone(),
+                        args: Vec::new(),
                     })
                 }));
         }
@@ -204,6 +214,7 @@ impl ArtStorm {
             name,
             package: package_path(&directory, root.as_deref()),
             directory,
+            args: Vec::new(),
         };
         if tab.saving {
             self.report("Дождитесь сохранения package.json", cx);
@@ -238,13 +249,13 @@ impl ArtStorm {
             .spawn(async move { Scripts::discover(&root, || scan_token.strong_count() == 0) });
         picker.task = Some(cx.spawn_in(window, async move |view, cx| {
             let scripts = scan.await;
-            let _ = view.update_in(cx, |view, _, cx| {
+            let _ = view.update_in(cx, |view, window, cx| {
                 if token.strong_count() > 0
                     && let Some(picker) = &mut view.picker
                 {
                     picker.npm_scripts = scripts;
                     picker.task = None;
-                    picker.filter_npm_scripts();
+                    view.search_picker(window, cx);
                     cx.notify();
                 }
             });
