@@ -25,18 +25,34 @@ jobs:
         run: |
           choco install nsis --yes --no-progress
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./packaging/windows.ps1 -MakeNsis "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
-      - name: Smoke-test installation and removal
+          $metadata = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = ($metadata.packages | Where-Object name -eq artstorm).version
+          ./packaging/windows.ps1 -MakeNsis "${env:ProgramFiles(x86)}\NSIS\makensis.exe" -Version $version
+          "ARTSTORM_VERSION=$version" >> $env:GITHUB_ENV
+      - name: Smoke-test installation, upgrade and removal
         shell: pwsh
         run: |
-          $setup = (Get-Item dist/ArtStorm-0.1.0-x64-setup.exe).FullName
-          if ((Start-Process -FilePath $setup -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru).ExitCode -ne 0) {
+          $setup = (Get-Item "dist/ArtStorm-$env:ARTSTORM_VERSION-x64-setup.exe").FullName
+          $install = Join-Path $env:RUNNER_TEMP 'ArtStorm custom location'
+          if ((Start-Process -FilePath $setup -ArgumentList "/S /D=$install" -WindowStyle Hidden -Wait -PassThru).ExitCode -ne 0) {
             throw 'Installation failed'
           }
-          $install = Join-Path $env:LOCALAPPDATA 'Programs\ArtStorm'
+          Set-Content -LiteralPath "$install\artstorm.exe" -Value 'previous build'
+          $editor = Start-Process -FilePath pwsh -ArgumentList '-NoProfile -Command Start-Sleep -Seconds 60' -WindowStyle Hidden -PassThru
+          try {
+            $upgrade = Start-Process -FilePath $setup -ArgumentList "/S /UPDATEPID=$($editor.Id) /D=$install" -WindowStyle Hidden -PassThru
+            Start-Sleep -Seconds 2
+            if ($upgrade.HasExited -or (Get-Content -LiteralPath "$install\artstorm.exe" -Raw).Trim() -ne 'previous build') {
+              throw 'The installer did not wait for the editor'
+            }
+          } finally {
+            Stop-Process -Id $editor.Id -ErrorAction SilentlyContinue
+          }
+          if (!$upgrade.WaitForExit(30000) -or $upgrade.ExitCode -ne 0) { throw 'Upgrade failed' }
           $versionLog = Join-Path $env:RUNNER_TEMP 'artstorm-version.txt'
           $app = Start-Process -FilePath "$install\artstorm.exe" -ArgumentList '--version' -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput $versionLog
-          if ($app.ExitCode -ne 0 -or (Get-Content -Raw -LiteralPath $versionLog).Trim() -ne 'ArtStorm 0.1.0') {
+          if ($app.ExitCode -ne 0 -or (Get-Content -Raw -LiteralPath $versionLog).Trim() -ne "ArtStorm $env:ARTSTORM_VERSION") {
             throw 'Installed executable did not report its version'
           }
           if ((Start-Process -FilePath "$install\Uninstall.exe" -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru).ExitCode -ne 0) {
@@ -67,11 +83,15 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo test --locked -p editor-language rust_analyzer_serves_definition_completion_and_diagnostics -- --ignored
       - run: cargo build --release --locked
-      - run: bash packaging/ubuntu.sh
+      - name: Build Debian package
+        run: |
+          version=$(cargo metadata --format-version 1 --no-deps --locked | jq -er '.packages[] | select(.name == "artstorm") | .version')
+          VERSION="$version" bash packaging/ubuntu.sh
+          echo "ARTSTORM_VERSION=$version" >> "$GITHUB_ENV"
       - name: Smoke-test installation and removal
         run: |
-          sudo apt-get install -y ./dist/artstorm_0.1.0_amd64.deb
-          test "$(artstorm --version)" = "ArtStorm 0.1.0"
+          sudo apt-get install -y "./dist/artstorm_${ARTSTORM_VERSION}_amd64.deb"
+          test "$(artstorm --version)" = "ArtStorm $ARTSTORM_VERSION"
           sudo apt-get remove -y artstorm
           test ! -e /usr/bin/artstorm
       - uses: actions/upload-artifact@v4

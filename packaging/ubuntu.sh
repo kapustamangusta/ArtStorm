@@ -30,7 +30,7 @@ Architecture: amd64
 Section: editors
 Priority: optional
 Maintainer: ArtStorm contributors
-Depends: ${deps#shlibs:Depends=}, libvulkan1, fonts-dejavu-core, fonts-dejavu-mono
+Depends: ${deps#shlibs:Depends=}, ca-certificates, curl, libvulkan1, fonts-dejavu-core, fonts-dejavu-mono
 Recommends: mesa-vulkan-drivers, xdg-desktop-portal, xdg-desktop-portal-gtk | xdg-desktop-portal-gnome
 Description: Native code editor with Rust support
  Install rust-analyzer separately to enable language server features.

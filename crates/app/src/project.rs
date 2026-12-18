@@ -8,8 +8,8 @@ use std::{
 
 use editor_core::{Document, Selection};
 use editor_language::{Language, Syntax, lsp};
-use editor_workspace::{FileIndex, OpenFile, SaveJob, SaveOutcome, dunce_path, normalize, search};
-use gpui::{Context, PathPromptOptions, PromptLevel, Window};
+use editor_workspace::{FileIndex, OpenFile, SaveOutcome, dunce_path, normalize, search};
+use gpui::{Context, PathPromptOptions, PromptLevel, Task, Window};
 
 use crate::{
     ArtStorm, Buffer, LanguageSession, Picker, PickerMode, PickerResult, ServerKey, Suggestions,
@@ -531,6 +531,9 @@ impl ArtStorm {
     }
 
     pub fn can_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.closing {
+            return false;
+        }
         self.finish_input_composition(window, cx);
         if self.buffers.iter().any(|tab| tab.saving) {
             self.report("Дождитесь сохранения файлов", cx);
@@ -539,33 +542,31 @@ impl ArtStorm {
         if self.buffers.iter().all(|tab| !tab.file.dirty()) {
             return self.remove_checkpoints(window, cx);
         }
-        if !self.closing {
-            self.closing = true;
-            let answer = window.prompt(
-                PromptLevel::Warning,
-                "Закрыть ArtStorm без сохранения?",
-                Some("В открытых вкладках есть несохранённые изменения."),
-                &["Отмена", "Выйти"],
-                cx,
-            );
-            cx.spawn_in(window, async move |view, cx| {
-                let exit = answer.await == Ok(1);
-                let _ = view.update_in(cx, |view, window, cx| {
-                    view.closing = false;
-                    if exit
-                        && view.buffers.iter().all(|tab| !tab.saving)
-                        && view.remove_checkpoints(window, cx)
-                    {
-                        window.remove_window();
-                    }
-                });
-            })
-            .detach();
-        }
+        self.closing = true;
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Закрыть ArtStorm без сохранения?",
+            Some("В открытых вкладках есть несохранённые изменения."),
+            &["Отмена", "Выйти"],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            let exit = answer.await == Ok(1);
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.closing = false;
+                if exit
+                    && view.buffers.iter().all(|tab| !tab.saving)
+                    && view.remove_checkpoints(window, cx)
+                {
+                    window.remove_window();
+                }
+            });
+        })
+        .detach();
         false
     }
 
-    fn remove_checkpoints(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn remove_checkpoints(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         let ids: Vec<_> = self.buffers.iter().map(|tab| tab.id).collect();
         let mut removed = true;
         for &id in &ids {
@@ -586,45 +587,75 @@ impl ArtStorm {
     }
 
     pub(crate) fn save_tab(&mut self, id: u64, window: &Window, cx: &mut Context<Self>) {
+        if let Some(task) = self.save_tab_task(id, window, cx) {
+            task.detach();
+        }
+    }
+
+    pub(crate) fn save_tab_task(
+        &mut self,
+        id: u64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<bool>> {
         if self.active_pane().selected == Some(id) {
             self.finish_input_composition(window, cx);
         }
-        let Some(tab) = self.buffer_mut(id) else {
-            return;
-        };
+        let tab = self.buffer_mut(id)?;
         if tab.saving || !tab.file.dirty() {
-            return;
+            return None;
         }
         tab.saving = true;
         let job = tab.file.save_job();
-        self.save(id, job, None, window, cx);
-    }
-
-    fn save(
-        &mut self,
-        id: u64,
-        job: SaveJob,
-        confirmed_disk: Option<Option<Arc<[u8]>>>,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        let task = cx.background_executor().spawn(async move {
-            match confirmed_disk {
-                Some(bytes) => job.run_with_expected(bytes),
-                None => job.run(),
-            }
-        });
+        let executor = cx.background_executor().clone();
         self.report("Сохранение…", cx);
-        cx.spawn_in(window, async move |view, cx| {
-            let result = task.await;
-            let _ = view.update_in(cx, |view, window, cx| {
-                let Some(tab) = view.buffers.iter_mut().find(|tab| tab.id == id) else {
-                    return;
+        Some(cx.spawn_in(window, async move |view, cx| {
+            let mut result = executor.spawn(async move { job.run() }).await;
+            while let Ok(SaveOutcome::Conflict(bytes)) = result {
+                let Ok(answer) = view.update_in(cx, |view, window, cx| {
+                    let tab = view.buffer(id)?;
+                    Some(window.prompt(
+                        PromptLevel::Warning,
+                        if bytes.is_some() {
+                            "Файл изменился на диске"
+                        } else {
+                            "Файл удалён с диска"
+                        },
+                        Some(&tab.file.path.to_string_lossy()),
+                        &["Отмена", "Записать версию редактора"],
+                        cx,
+                    ))
+                }) else {
+                    return false;
                 };
+                let Some(answer) = answer else { return false };
+                if answer.await != Ok(1) {
+                    let _ = view.update_in(cx, |view, _, cx| {
+                        if let Some(tab) = view.buffer_mut(id) {
+                            tab.saving = false;
+                            view.report("Сохранение отменено", cx);
+                        }
+                    });
+                    return false;
+                }
+                let Ok(Some(retry)) = view.update_in(cx, |view, _, _| {
+                    view.buffer_mut(id).map(|tab| tab.file.save_job())
+                }) else {
+                    return false;
+                };
+                let task = executor.spawn(async move { retry.run_with_expected(bytes) });
+                let _ = view.update_in(cx, |view, _, cx| view.report("Сохранение…", cx));
+                result = task.await;
+            }
+            view.update_in(cx, |view, window, cx| {
+                let Some(tab) = view.buffers.iter_mut().find(|tab| tab.id == id) else {
+                    return false;
+                };
+                tab.saving = false;
                 match result {
                     Ok(SaveOutcome::Saved(saved)) => {
-                        tab.saving = false;
                         tab.file.mark_saved(saved);
+                        let clean = !tab.file.dirty();
                         if let Some(uri) = &tab.uri
                             && let Some(session) = tab
                                 .server_key
@@ -633,64 +664,25 @@ impl ArtStorm {
                         {
                             session.client.save(uri.clone());
                         }
-                        let message = if tab.file.dirty() {
-                            "Снимок сохранён · есть новые правки"
-                        } else {
+                        let message = if clean {
                             "Файл сохранён"
+                        } else {
+                            "Снимок сохранён · есть новые правки"
                         };
                         view.report(message, cx);
                         view.checkpoint(id, window, cx);
                         view.refresh_git(window, cx);
+                        clean
                     }
-                    Ok(SaveOutcome::Conflict(bytes)) => view.save_conflict(id, bytes, window, cx),
+                    Ok(SaveOutcome::Conflict(_)) => unreachable!(),
                     Err(error) => {
-                        tab.saving = false;
                         view.report(format!("Сохранение: {error:#}"), cx);
+                        false
                     }
                 }
-            });
-        })
-        .detach();
-    }
-
-    fn save_conflict(
-        &mut self,
-        id: u64,
-        bytes: Option<Arc<[u8]>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(tab) = self.buffers.iter().find(|tab| tab.id == id) else {
-            return;
-        };
-        let path = tab.file.path.to_string_lossy();
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            if bytes.is_some() {
-                "Файл изменился на диске"
-            } else {
-                "Файл удалён с диска"
-            },
-            Some(&path),
-            &["Отмена", "Записать версию редактора"],
-            cx,
-        );
-        cx.spawn_in(window, async move |view, cx| {
-            let overwrite = answer.await == Ok(1);
-            let _ = view.update_in(cx, |view, window, cx| {
-                let Some(tab) = view.buffers.iter_mut().find(|tab| tab.id == id) else {
-                    return;
-                };
-                if overwrite {
-                    let job = tab.file.save_job();
-                    view.save(id, job, Some(bytes), window, cx);
-                } else {
-                    tab.saving = false;
-                    view.report("Сохранение отменено", cx);
-                }
-            });
-        })
-        .detach();
+            })
+            .unwrap_or(false)
+        }))
     }
 
     pub fn open_picker(&mut self, mode: PickerMode, window: &mut Window, cx: &mut Context<Self>) {

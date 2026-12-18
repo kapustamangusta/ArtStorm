@@ -14,6 +14,8 @@ mod refactor;
 mod settings;
 mod terminal;
 mod ui;
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+mod update;
 
 use std::{
     collections::{HashMap, HashSet},

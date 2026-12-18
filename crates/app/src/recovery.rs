@@ -337,6 +337,8 @@ impl ArtStorm {
                 if let Some(path) = initial {
                     view.open_initial(path, window, cx);
                 }
+                #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+                view.check_for_update(window, cx);
                 cx.notify();
             });
         })
