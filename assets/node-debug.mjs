@@ -11,6 +11,28 @@ if (isMainThread) {
     if (gate) {
         while (!existsSync(gate)) await delay(10);
     }
+    if (process.env.ARTSTORM_DEBUG_ATTACH) {
+        const { attach } = await import('./attach.mjs');
+        try {
+            const session = await attach(Number(process.env.ARTSTORM_DEBUG_ATTACH));
+            await debug({ directory: process.env.ARTSTORM_DEBUG_DIRECTORY, mapped: true }, session);
+        } catch (error) {
+            console.error(error.message);
+            process.exit(1);
+        }
+    } else {
+        await startWorker();
+    }
+} else if (workerData?.artStormDebugger) {
+    const active = setInterval(() => {}, 1000);
+    try {
+        await debug(workerData);
+    } finally {
+        clearInterval(active);
+    }
+}
+
+async function startWorker() {
     const worker = new Worker(new URL(import.meta.url), {
         execArgv: [],
         workerData: {
@@ -25,17 +47,10 @@ if (isMainThread) {
         worker.once('exit', (code) => reject(new Error(`Поток Inspector завершился с кодом ${code}`)));
     });
     worker.unref();
-} else if (workerData?.artStormDebugger) {
-    const active = setInterval(() => {}, 1000);
-    try {
-        await debug(workerData);
-    } finally {
-        clearInterval(active);
-    }
 }
 
-async function debug({ directory, mapped }) {
-    const session = new Session();
+async function debug({ directory, mapped }, remote) {
+    const session = remote ?? new Session();
     const output = join(directory, 'events.jsonl');
     const input = join(directory, 'commands.jsonl');
     const emit = (event) => appendFileSync(output, JSON.stringify(event) + '\n');
@@ -51,6 +66,7 @@ async function debug({ directory, mapped }) {
     let pause = 0;
     let paused = false;
     let offset = 0;
+    let instrumentation;
 
     function fileUrl(value, base) {
         try {
@@ -107,7 +123,7 @@ async function debug({ directory, mapped }) {
     }
 
     async function bindScript(script) {
-        if (boundScripts.has(script.scriptId)) return;
+        if (!breakpoints.length || boundScripts.has(script.scriptId)) return;
         const map = mapFor(script);
         const sources = map ? map.sources : [fileUrl(script.url)];
         const points = breakpoints.filter((bp) => sources.includes(bp.url));
@@ -138,6 +154,17 @@ async function debug({ directory, mapped }) {
         boundScripts.clear();
         breakpoints = points.map((point) => ({ ...point, url: pathToFileURL(point.path).href }));
         if (mapped) {
+            // Avoid interrupting the target on every new script when no
+            // source breakpoints need to be bound.
+            if (points.length && !instrumentation) {
+                const result = await post('Debugger.setInstrumentationBreakpoint', {
+                    instrumentation: 'beforeScriptExecution',
+                });
+                instrumentation = result.breakpointId;
+            } else if (!points.length && instrumentation) {
+                await post('Debugger.removeBreakpoint', { breakpointId: instrumentation });
+                instrumentation = undefined;
+            }
             for (const script of scripts.values()) {
                 if (fileUrl(script.url)) await bindScript(script);
             }
@@ -191,7 +218,7 @@ async function debug({ directory, mapped }) {
         if (paused && token === pause) emit({ event: 'variables', pause: token, frame: index, items });
     }
 
-    session.connectToMainThread();
+    if (!remote) session.connectToMainThread();
     session.on('Debugger.scriptParsed', ({ params }) => scripts.set(params.scriptId, params));
     session.on('Debugger.breakpointResolved', ({ params }) => {
         const item = installed.get(params.breakpointId);
@@ -247,9 +274,6 @@ async function debug({ directory, mapped }) {
     });
     await post('Runtime.enable');
     await post('Debugger.enable');
-    if (mapped) {
-        await post('Debugger.setInstrumentationBreakpoint', { instrumentation: 'beforeScriptExecution' });
-    }
 
     const commands = {
         continue: 'Debugger.resume', stepOver: 'Debugger.stepOver',
@@ -269,9 +293,16 @@ async function debug({ directory, mapped }) {
                         await replace(command.points);
                         if (!ready) {
                             ready = true;
-                            parentPort.postMessage({});
+                            if (remote) await post('Runtime.runIfWaitingForDebugger');
+                            else parentPort.postMessage({});
                             emit({ event: 'ready' });
                         }
+                    } else if (remote && command.action === 'stop') {
+                        await post('Debugger.disable');
+                        remote.disconnect();
+                        return;
+                    } else if (remote && command.action === 'pause' && !paused) {
+                        await post('Debugger.pause');
                     } else if (command.action === 'variables' && command.pause === pause) {
                         await variables(command.frame);
                     } else if (paused && Object.hasOwn(commands, command.action)) {
@@ -281,6 +312,7 @@ async function debug({ directory, mapped }) {
             }
         } catch (error) {
             if (!ready) {
+                if (remote) throw error;
                 parentPort.postMessage({ error: error.message });
                 return;
             }

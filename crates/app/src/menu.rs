@@ -447,6 +447,7 @@ impl ArtStorm {
                         RunTests,
                         Debugger,
                         StartDebugger,
+                        AttachDebugger,
                         SelectRunConfiguration,
                         RunNpmScript,
                         Theme,

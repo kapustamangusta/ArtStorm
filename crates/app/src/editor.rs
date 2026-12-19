@@ -276,6 +276,7 @@ pub(crate) enum Command {
     RunTests,
     Debugger,
     StartDebugger,
+    AttachDebugger,
     ToggleBreakpoint,
     ContinueDebugger,
     Theme,
@@ -448,6 +449,7 @@ commands! {
     RunTests => [] in "ArtStorm" => Command::RunTests; "Запустить Vitest", Project,
     Debugger => [] in "ArtStorm" => Command::Debugger; "Переключить панель отладки Node.js", Global,
     StartDebugger => ["shift-f9"] in "ArtStorm" => Command::StartDebugger; "Отладить текущий файл в Node.js", File,
+    AttachDebugger => [] in "ArtStorm" => Command::AttachDebugger; "Подключиться к процессу Node.js (Attach to Process)", Global,
     ToggleBreakpoint => ["ctrl-f8"] in "ArtStorm && EditorInput" => Command::ToggleBreakpoint; "Переключить точку останова", File,
     ContinueDebugger => ["f9"] in "ArtStorm" => Command::ContinueDebugger; "Продолжить отладку Node.js", Global,
     Definition => ["f12"] => Command::Definition; "Перейти к определению", LanguageServer,
@@ -883,6 +885,7 @@ impl ArtStorm {
                 self.toggle_bottom_tool(crate::ui::BottomTool::Debugger, window, cx)
             }
             Command::StartDebugger => self.start_debugger(window, cx),
+            Command::AttachDebugger => self.open_attach_debugger(window, cx),
             Command::ToggleBreakpoint => {
                 if let Some(tab) = self.tab() {
                     let doc = &tab.file.document;

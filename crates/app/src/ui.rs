@@ -251,7 +251,11 @@ impl ArtStorm {
                     "run-stop",
                     "■",
                     if node {
-                        "Остановить отладку Node.js"
+                        if self.debugger.attached() {
+                            "Отключиться от Node.js"
+                        } else {
+                            "Остановить отладку Node.js"
+                        }
                     } else {
                         "Остановить текущий npm-скрипт"
                     },
@@ -1044,6 +1048,7 @@ impl ArtStorm {
             PickerMode::NpmScripts => "Запустить npm-скрипт".to_owned(),
             PickerMode::RunConfigurations => "Конфигурации запуска".to_owned(),
             PickerMode::NodeConfiguration => "Конфигурация отладки Node.js".to_owned(),
+            PickerMode::AttachDebugger => "Node.js Inspector · Порт на 127.0.0.1".to_owned(),
             PickerMode::References(_) => {
                 format!("Использования символа ({})", picker.references.len())
             }
@@ -1231,6 +1236,13 @@ impl ArtStorm {
                                             cx,
                                         ))
                                     })
+                                    .when(picker.mode == PickerMode::AttachDebugger, |row| {
+                                        row.child(button("attach-confirm", "Подключиться", "Enter", theme)
+                                            .text_color(theme.accent)
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.submit_attach_debugger(window, cx);
+                                            })))
+                                    })
                                     .when(
                                         picker.mode == PickerMode::Rename
                                             && picker.rename.is_none(),
@@ -1304,6 +1316,12 @@ impl ArtStorm {
                                         "В проекте нет доступных npm-скриптов"
                                     } else {
                                         "Нет совпадений"
+                                    }
+                                } else if picker.mode == PickerMode::AttachDebugger {
+                                    if crate::debugger::inspector_port(&picker.query.snapshot().text()).is_some() {
+                                        "Запустите процесс с --inspect или --inspect-brk и укажите его порт"
+                                    } else {
+                                        "Укажите номер порта от 1 до 65535"
                                     }
                                 } else if picker.mode == PickerMode::Rename {
                                     if picker.rename.is_some() {

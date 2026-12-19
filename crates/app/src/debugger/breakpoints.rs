@@ -42,7 +42,8 @@ impl Breakpoints {
             debugger
                 .session
                 .as_ref()
-                .is_none_or(|session| !path.starts_with(&session.root))
+                .and_then(|session| session.root.as_deref())
+                .is_none_or(|root| !path.starts_with(root))
                 || debugger.verified.contains(&point)
         })
     }

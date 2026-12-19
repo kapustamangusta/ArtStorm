@@ -13,7 +13,9 @@ use editor_language::lsp;
 use gpui::BackgroundExecutor;
 use serde::{Deserialize, Serialize};
 
-use super::{Breakpoint, Launch};
+use super::{Breakpoint, Launch, Target};
+
+const ATTACH: &str = include_str!("../../../../assets/node-attach.mjs");
 
 const BOOTSTRAP: &str = include_str!("../../../../assets/node-debug.mjs");
 
@@ -22,6 +24,7 @@ const BOOTSTRAP: &str = include_str!("../../../../assets/node-debug.mjs");
 pub(super) enum Action {
     Breakpoints { points: Vec<Breakpoint> },
     Variables { pause: u64, frame: usize },
+    Pause,
     Continue,
     StepOver,
     StepInto,
@@ -71,24 +74,18 @@ pub(super) enum Event {
 }
 
 pub(super) async fn execute(
-    launch: Launch,
+    target: Target,
     initial: Vec<Breakpoint>,
     commands: Receiver<Action>,
     events: async_channel::Sender<Event>,
     executor: BackgroundExecutor,
 ) {
-    let result = run(&launch, initial, commands, &events, executor).await;
+    let result = run(&target, initial, commands, &events, executor).await;
     let message = result.unwrap_or_else(|error| format!("{error:#}"));
     let _ = events.send(Event::Finished(message)).await;
 }
 
-async fn run(
-    launch: &Launch,
-    initial: Vec<Breakpoint>,
-    commands: Receiver<Action>,
-    events: &async_channel::Sender<Event>,
-    executor: BackgroundExecutor,
-) -> Result<String> {
+fn launch_command(launch: &Launch, node: &std::ffi::OsStr, preload: &Path) -> Result<Command> {
     let entry = &launch.entry;
     let root = &launch.root;
     ensure!(
@@ -106,19 +103,12 @@ async fn run(
             .ancestors()
             .take_while(|path| path.starts_with(root))
             .any(|path| path.join("node_modules/tsx/package.json").is_file());
-    let node = env::var_os("ARTSTORM_NODE").unwrap_or_else(|| {
-        if cfg!(windows) {
-            "node.exe".into()
-        } else {
-            "node".into()
-        }
-    });
     let strip_types = if is_typescript && !mapped {
         ensure!(
             entry.extension().is_none_or(|ext| ext != "tsx"),
             "Для TSX нужен tsx в зависимостях пакета."
         );
-        let version = command(&node)
+        let version = command(node)
             .arg("--version")
             .output()
             .context("Не удалось запустить Node.js из PATH")?;
@@ -134,27 +124,15 @@ async fn run(
         false
     };
 
-    let directory = tempfile::tempdir()?;
-    let preload = directory.path().join("debug.mjs");
-    let command_file = directory.path().join("commands.jsonl");
-    let event_file = directory.path().join("events.jsonl");
-    let log_file = directory.path().join("output.log");
-    fs::write(&preload, BOOTSTRAP)?;
-    let mut input = File::create(command_file)?;
-    send(&mut input, &Action::Breakpoints { points: initial })?;
-    let out = File::create(&log_file)?;
-    let mut child = command(&node);
+    let mut child = command(node);
     child
         .arg("--import")
-        .arg(lsp::file_uri(&preload).context("Неверный путь к модулю отладки")?)
+        .arg(lsp::file_uri(preload).context("Неверный путь к модулю отладки")?)
         .envs(&launch.env)
-        .env("ARTSTORM_DEBUG_DIRECTORY", directory.path())
+        .env_remove("ARTSTORM_DEBUG_ATTACH")
         .env("ARTSTORM_DEBUG_MAPPED", if mapped { "1" } else { "0" })
         .env_remove("ARTSTORM_DEBUG_GATE")
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(out.try_clone()?)
-        .stderr(out);
+        .current_dir(cwd);
     if mapped {
         child.arg("--import");
         if cwd == package {
@@ -162,7 +140,7 @@ async fn run(
         } else {
             // --import resolves bare modules from cwd. Resolve the loader in the
             // entry package even when the application runs in another directory.
-            let loader = command(&node)
+            let loader = command(node)
                 .current_dir(&package)
                 .args([
                     "--input-type=module",
@@ -182,6 +160,53 @@ async fn run(
         child.arg("--experimental-strip-types");
     }
     child.arg("--").arg(entry).args(&launch.args);
+    Ok(child)
+}
+
+async fn run(
+    target: &Target,
+    initial: Vec<Breakpoint>,
+    commands: Receiver<Action>,
+    events: &async_channel::Sender<Event>,
+    executor: BackgroundExecutor,
+) -> Result<String> {
+    let node = env::var_os("ARTSTORM_NODE").unwrap_or_else(|| {
+        if cfg!(windows) {
+            "node.exe".into()
+        } else {
+            "node".into()
+        }
+    });
+    let attached = matches!(target, Target::Attach(_));
+    let directory = tempfile::tempdir()?;
+    let preload = directory.path().join("debug.mjs");
+    let command_file = directory.path().join("commands.jsonl");
+    let event_file = directory.path().join("events.jsonl");
+    let log_file = directory.path().join("output.log");
+    fs::write(&preload, BOOTSTRAP)?;
+    let mut input = File::create(command_file)?;
+    send(&mut input, &Action::Breakpoints { points: initial })?;
+    let out = File::create(&log_file)?;
+    let mut child = match target {
+        Target::Launch(launch) => launch_command(launch, &node, &preload)?,
+        Target::Attach(port) => {
+            // The job owns only our Inspector client, never the existing process.
+            fs::write(directory.path().join("attach.mjs"), ATTACH)?;
+            let mut helper = command(&node);
+            helper
+                .args(["--no-warnings", "--experimental-websocket"])
+                .arg(&preload)
+                .env("ARTSTORM_DEBUG_ATTACH", port.to_string())
+                .env_remove("NODE_OPTIONS")
+                .env_remove("ARTSTORM_DEBUG_GATE");
+            helper
+        }
+    };
+    child
+        .env("ARTSTORM_DEBUG_DIRECTORY", directory.path())
+        .stdin(Stdio::null())
+        .stdout(out.try_clone()?)
+        .stderr(out);
     #[cfg(windows)]
     let job = {
         let job = crate::process_job::ProcessJob::new()?;
@@ -214,14 +239,24 @@ async fn run(
     let mut output_offset = 0;
     let started = Instant::now();
     let mut ready = false;
+    let mut disconnecting = None;
+    let stopped = if attached {
+        "Отладчик отключён"
+    } else {
+        "Отладка остановлена"
+    };
     loop {
-        if events.is_closed() {
-            return Ok("Отладка остановлена".into());
+        if events.is_closed() || disconnecting.is_some_and(|until| Instant::now() >= until) {
+            return Ok(stopped.into());
         }
-        loop {
+        while disconnecting.is_none() {
             match commands.try_recv() {
                 Ok(Action::Stop) | Err(TryRecvError::Disconnected) => {
-                    return Ok("Отладка остановлена".into());
+                    if !attached || !ready {
+                        return Ok(stopped.into());
+                    }
+                    send(&mut input, &Action::Stop)?;
+                    disconnecting = Some(Instant::now() + Duration::from_secs(2));
                 }
                 Ok(action) => send(&mut input, &action)?,
                 Err(TryRecvError::Empty) => break,
@@ -236,6 +271,17 @@ async fn run(
             let _ = events.send(Event::Output(text)).await;
         }
         if let Some(status) = status {
+            if let Target::Attach(port) = target {
+                return Ok(if disconnecting.is_some() {
+                    stopped.into()
+                } else if ready {
+                    format!("Соединение с Node.js на порту {port} закрыто")
+                } else {
+                    format!(
+                        "Не удалось подключиться к 127.0.0.1:{port}. Проверьте порт и --inspect"
+                    )
+                });
+            }
             return Ok(format!("Node.js завершился ({status})"));
         }
         ensure!(

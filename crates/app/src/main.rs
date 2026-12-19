@@ -104,6 +104,7 @@ enum PickerMode {
     NpmScripts,
     RunConfigurations,
     NodeConfiguration,
+    AttachDebugger,
     Rename,
 }
 

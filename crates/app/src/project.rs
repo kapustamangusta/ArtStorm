@@ -852,6 +852,7 @@ impl ArtStorm {
             PickerMode::Symbols => return picker.filter_symbols(),
             PickerMode::NpmScripts => return picker.filter_npm_scripts(),
             PickerMode::RunConfigurations => return self.filter_run_configurations(),
+            PickerMode::AttachDebugger => return,
             PickerMode::NodeConfiguration => {
                 if let Some(form) = &mut picker.node_form {
                     form.error = None;
@@ -963,6 +964,10 @@ impl ArtStorm {
         let Some(picker) = &mut self.picker else {
             return;
         };
+        if picker.mode == PickerMode::AttachDebugger {
+            self.submit_attach_debugger(window, cx);
+            return;
+        }
         if picker.mode == PickerMode::NodeConfiguration {
             self.save_node_configuration(window, cx);
             return;
