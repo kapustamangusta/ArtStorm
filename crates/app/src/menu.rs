@@ -440,6 +440,7 @@ impl ArtStorm {
                 self.menu_commands(
                     &[
                         Terminal,
+                        Runs,
                         Project,
                         Git,
                         Diagnostics,

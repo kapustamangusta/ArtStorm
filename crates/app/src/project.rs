@@ -214,7 +214,7 @@ impl ArtStorm {
             self.project_settings = ProjectSettings::default();
             self.reset_terminals(window, cx);
             self.tests = Default::default();
-            self.debugger = Default::default();
+
             for pane in &mut self.panes {
                 pane.open_generation += 1;
             }

@@ -28,14 +28,13 @@ pub(super) const INITIAL_SIZE: PtySize = PtySize {
 pub(super) struct Screen {
     pub parser: vt100::Parser<Responses>,
     pub status: Status,
-    pub script: Option<Script>,
 }
 
 pub(super) enum Status {
     Starting,
     Running,
     Stopping,
-    Done(String),
+    Done(String, bool),
 }
 
 #[derive(Default)]
@@ -66,12 +65,10 @@ pub(super) struct Session {
 enum Command {
     Input(Vec<u8>),
     Resize(PtySize),
-    Run(Script),
     Stop,
     Restart,
 }
 
-#[derive(Clone)]
 pub(super) enum Launch {
     Shell(PathBuf),
     Npm(Script),
@@ -91,7 +88,7 @@ impl Launch {
                 format!("Оболочка завершилась ({status})")
             }
             (Self::Npm(_), Ok(Outcome::Exited(status))) => {
-                format!("Скрипт завершился · код {}", status.exit_code())
+                crate::runs::exit_message(status.exit_code(), status.success())
             }
             (_, Ok(Outcome::Stopped)) => "Скрипт остановлен".into(),
             (_, Ok(Outcome::Closed)) => "Терминал закрыт".into(),
@@ -102,7 +99,7 @@ impl Launch {
                 )
             }
             (Self::Shell(_), Err(error)) => format!("Ошибка терминала: {error:#}"),
-            (_, Ok(Outcome::Next(_))) => unreachable!(),
+            (_, Ok(Outcome::Restart)) => unreachable!(),
         }
     }
 }
@@ -111,7 +108,7 @@ enum Outcome {
     Exited(portable_pty::ExitStatus),
     Stopped,
     Closed,
-    Next(Launch),
+    Restart,
 }
 
 fn parser(size: PtySize) -> vt100::Parser<Responses> {
@@ -119,17 +116,28 @@ fn parser(size: PtySize) -> vt100::Parser<Responses> {
 }
 
 impl Session {
+    #[cfg(test)]
     pub fn spawn(launch: Launch, updates: async_channel::Sender<()>) -> io::Result<Self> {
+        Self::spawn_tracked(launch, updates, async_channel::bounded(1).0)
+    }
+
+    pub fn spawn_tracked(
+        launch: Launch,
+        updates: async_channel::Sender<()>,
+        worker: async_channel::Sender<()>,
+    ) -> io::Result<Self> {
         let screen = Arc::new(Mutex::new(Screen {
             parser: parser(INITIAL_SIZE),
             status: Status::Starting,
-            script: launch.script().cloned(),
         }));
         let (commands, receiver) = mpsc::channel();
         let worker_screen = screen.clone();
         thread::Builder::new()
             .name("terminal-session".into())
-            .spawn(move || work(launch, receiver, worker_screen, updates))?;
+            .spawn(move || {
+                work(launch, receiver, worker_screen, updates);
+                drop(worker);
+            })?;
         Ok(Self { screen, commands })
     }
 
@@ -147,10 +155,6 @@ impl Session {
         let _ = self.commands.send(Command::Resize(size));
     }
 
-    pub fn run_script(&self, script: Script) {
-        let _ = self.commands.send(Command::Run(script));
-    }
-
     pub fn stop_script(&self) {
         let _ = self.commands.send(Command::Stop);
     }
@@ -161,7 +165,7 @@ impl Session {
 }
 
 fn work(
-    mut launch: Launch,
+    launch: Launch,
     commands: mpsc::Receiver<Command>,
     screen: Arc<Mutex<Screen>>,
     updates: async_channel::Sender<()>,
@@ -172,18 +176,15 @@ fn work(
             let mut state = screen.lock().unwrap();
             state.parser = parser(size);
             state.status = Status::Starting;
-            state.script = launch.script().cloned();
         }
         let _ = updates.try_send(());
         let result = match run(&launch, &mut size, &commands, &screen, &updates) {
-            Ok(Outcome::Next(next)) => {
-                launch = next;
-                continue;
-            }
+            Ok(Outcome::Restart) => continue,
             Ok(Outcome::Closed) => return,
             result => result,
         };
         let error = result.is_err();
+        let failed = error || matches!(&result, Ok(Outcome::Exited(status)) if !status.success());
         let message = launch.status(result);
         {
             let mut state = screen.lock().unwrap();
@@ -191,7 +192,7 @@ fn work(
                 let line = format!("\r\n{message}\r\n");
                 state.parser.process(line.as_bytes());
             }
-            state.status = Status::Done(message);
+            state.status = Status::Done(message, failed);
         }
         let _ = updates.try_send(());
         if matches!(launch, Launch::Shell(_)) {
@@ -199,10 +200,6 @@ fn work(
         }
         loop {
             match commands.recv() {
-                Ok(Command::Run(script)) => {
-                    launch = Launch::Npm(script);
-                    break;
-                }
                 Ok(Command::Restart) => break,
                 Ok(Command::Resize(new_size)) => {
                     size = new_size;
@@ -385,8 +382,7 @@ fn run(
                         pair.master.resize(*size)?;
                         let _ = updates.try_send(());
                     }
-                    Ok(Command::Run(script)) => return Ok(Outcome::Next(Launch::Npm(script))),
-                    Ok(Command::Restart) => return Ok(Outcome::Next(launch.clone())),
+                    Ok(Command::Restart) => return Ok(Outcome::Restart),
                     Ok(Command::Stop) => return Ok(Outcome::Stopped),
                     Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(Outcome::Closed),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -484,7 +480,7 @@ server.listen(0, '127.0.0.1', () => {
         session.write(b"npm run dev\r".to_vec());
         let address = wait_for(&session, "npm startup", || {
             let screen = session.screen.lock().unwrap();
-            if let Status::Done(message) = &screen.status {
+            if let Status::Done(message, _) = &screen.status {
                 panic!("{message}");
             }
             let output = screen.parser.screen().contents();
@@ -542,7 +538,7 @@ server.listen(0, '127.0.0.1', () => {
         .unwrap();
         wait_for(&session, "npm exit", || {
             let state = session.screen.lock().unwrap();
-            if let Status::Done(message) = &state.status {
+            if let Status::Done(message, _) = &state.status {
                 assert!(
                     message.ends_with("код 7"),
                     "{message}\n{}",
@@ -557,6 +553,78 @@ server.listen(0, '127.0.0.1', () => {
             fs::read_to_string(package.join("ran-here")).unwrap(),
             r#"["--mode","с пробелом"]"#
         );
+    }
+
+    #[test]
+    #[ignore = "requires Node.js and npm on PATH"]
+    fn managed_npm_parallel_sessions_keep_output_and_lifetimes_separate() {
+        let project = tempfile::tempdir().unwrap();
+        fs::write(
+            project.path().join("package.json"),
+            r#"{"scripts":{"dev":"node server.cjs"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            project.path().join("server.cjs"),
+            r#"
+const name = process.argv[2];
+const server = require('node:net').createServer(socket => socket.end());
+server.listen(0, '127.0.0.1', () => {
+    require('node:fs').writeFileSync(name, String(server.address().port));
+    console.log("READY_" + name);
+});"#,
+        )
+        .unwrap();
+        let launch = |name: &str| {
+            let (sender, _) = async_channel::bounded(1);
+            Session::spawn(
+                Launch::Npm(Script {
+                    environment: Default::default(),
+                    name: "dev".into(),
+                    directory: project.path().to_path_buf(),
+                    package: ".".into(),
+                    args: vec![name.into()],
+                }),
+                sender,
+            )
+            .unwrap()
+        };
+        let ready = |session: &Session, name: &str, other: &str| {
+            wait_for(session, "isolated output", || {
+                let state = session.screen.lock().unwrap();
+                if let Status::Done(message, _) = &state.status {
+                    panic!("{message}");
+                }
+                let output = state.parser.screen().contents();
+                assert!(!output.contains(&format!("READY_{other}")));
+                if !output.contains(&format!("READY_{name}")) {
+                    return None;
+                }
+                let port = fs::read_to_string(project.path().join(name))
+                    .ok()?
+                    .parse::<u16>()
+                    .ok()?;
+                Some(("127.0.0.1", port))
+            })
+        };
+        let web = launch("web");
+        let api = launch("api");
+        let web_addr = ready(&web, "web", "api");
+        let api_addr = ready(&api, "api", "web");
+        assert_ne!(web_addr, api_addr);
+        web.stop_script();
+        wait_for(&web, "web stopped", || {
+            matches!(web.screen.lock().unwrap().status, Status::Done(_, false)).then_some(())
+        });
+        assert!(TcpStream::connect(web_addr).is_err());
+        assert!(TcpStream::connect(api_addr).is_ok());
+        web.restart_script();
+        wait_for(&web, "web restarting", || {
+            matches!(web.screen.lock().unwrap().status, Status::Running).then_some(())
+        });
+        assert!(TcpStream::connect(ready(&web, "web", "api")).is_ok());
+        assert_eq!(api_addr, ready(&api, "api", "web"));
+        assert!(TcpStream::connect(api_addr).is_ok());
     }
 
     #[test]
@@ -597,7 +665,7 @@ server.listen(last.port, '127.0.0.1', () => {
         let ready = |run| {
             wait_for(&session, "dev server startup", || {
                 let state = session.screen.lock().unwrap();
-                if let Status::Done(message) = &state.status
+                if let Status::Done(message, _) = &state.status
                     && message != "Скрипт остановлен"
                 {
                     panic!("{message}\n{}", state.parser.screen().contents());
@@ -622,7 +690,7 @@ server.listen(last.port, '127.0.0.1', () => {
         assert_eq!(ready(2), address);
         session.stop_script();
         wait_for(&session, "npm stop", || {
-            matches!(&session.screen.lock().unwrap().status, Status::Done(message)
+            matches!(&session.screen.lock().unwrap().status, Status::Done(message, _)
                 if message == "Скрипт остановлен")
             .then_some(())
         });

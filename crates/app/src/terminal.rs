@@ -11,17 +11,12 @@ use portable_pty::PtySize;
 
 use crate::{
     ArtStorm,
-    editor::{Command, code_font},
+    editor::code_font,
     npm::Script,
+    runs::{Phase, Process},
     ui::{BottomTool, Palette, button},
 };
 use session::{INITIAL_SIZE, Launch, Session, Status};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Tab {
-    Shell,
-    Npm,
-}
 
 pub(crate) struct Terminal {
     session: Session,
@@ -33,22 +28,20 @@ pub(crate) struct Terminal {
 impl ArtStorm {
     pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.bottom_tool == Some(BottomTool::Terminal) {
-            self.hide_terminal(window, cx);
-        } else if self.terminal_tab == Tab::Npm {
-            self.show_terminal_tab(Tab::Npm, window, cx);
-        } else {
-            self.show_shell(window, cx);
+            self.toggle_bottom_tool(BottomTool::Terminal, window, cx);
+            return;
         }
-    }
-
-    fn show_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else {
             return;
         };
         if self.terminal.is_none() {
             self.terminal = self.create_terminal(Launch::Shell(root), cx);
         }
-        self.show_terminal_tab(Tab::Shell, window, cx);
+        if let Some(terminal) = &self.terminal {
+            let focus = terminal.read(cx).focus.clone();
+            self.bottom_tool = Some(BottomTool::Terminal);
+            self.focus_terminal(&focus, window, cx);
+        }
     }
 
     pub(crate) fn run_npm_script(
@@ -57,36 +50,24 @@ impl ArtStorm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(terminal) = &self.npm_terminal {
-            terminal.read(cx).session.run_script(script);
+        self.launch_npm(script, None, window, cx);
+    }
+
+    pub(crate) fn launch_npm(
+        &mut self,
+        script: Script,
+        config: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = if script.package == "." {
+            format!("npm run {}", script.name)
         } else {
-            self.npm_terminal = self.create_terminal(Launch::Npm(script), cx);
-            if self.npm_terminal.is_none() {
-                return;
-            }
-        }
-        self.show_terminal_tab(Tab::Npm, window, cx);
-    }
-
-    pub(crate) fn npm_script_running(&self, cx: &Context<Self>) -> bool {
-        self.npm_terminal.as_ref().is_some_and(|terminal| {
-            matches!(
-                terminal.read(cx).session.screen.lock().unwrap().status,
-                Status::Starting | Status::Running
-            )
-        })
-    }
-
-    pub(crate) fn stop_npm_script(&mut self, cx: &mut Context<Self>) {
-        if let Some(terminal) = &self.npm_terminal {
-            terminal.read(cx).session.stop_script();
-        }
-    }
-
-    pub(crate) fn restart_npm_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(terminal) = &self.npm_terminal {
-            terminal.read(cx).session.restart_script();
-            self.show_terminal_tab(Tab::Npm, window, cx);
+            format!("npm run {} · {}", script.name, script.package)
+        };
+        if let Some(terminal) = self.create_terminal(Launch::Npm(script), cx) {
+            let id = self.runs.add(title, config, Process::Npm(terminal), cx);
+            self.show_run(id, window, cx);
         }
     }
 
@@ -96,7 +77,7 @@ impl ArtStorm {
         cx: &mut Context<Self>,
     ) -> Option<Entity<Terminal>> {
         let (sender, receiver) = async_channel::bounded(1);
-        let session = match Session::spawn(launch, sender) {
+        let session = match Session::spawn_tracked(launch, sender, self.run_workers.clone()) {
             Ok(session) => session,
             Err(error) => {
                 self.report(format!("Не удалось открыть терминал: {error}"), cx);
@@ -123,47 +104,23 @@ impl ArtStorm {
     }
 
     fn active_terminal(&self) -> Option<&Entity<Terminal>> {
-        if self.bottom_tool != Some(BottomTool::Terminal) {
-            return None;
-        }
-        match self.terminal_tab {
-            Tab::Shell => self.terminal.as_ref(),
-            Tab::Npm => self.npm_terminal.as_ref(),
-        }
-    }
-
-    fn show_terminal_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
-        let terminal = match tab {
-            Tab::Shell => &self.terminal,
-            Tab::Npm => &self.npm_terminal,
-        };
-        if let Some(terminal) = terminal {
-            let focus = terminal.read(cx).focus.clone();
-            self.terminal_tab = tab;
-            self.bottom_tool = Some(BottomTool::Terminal);
-            self.focus_terminal(&focus, window, cx);
-        }
-    }
-
-    fn hide_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.bottom_tool == Some(BottomTool::Terminal) {
-            self.toggle_bottom_tool(BottomTool::Terminal, window, cx);
-        }
-    }
-
-    fn close_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hide_terminal(window, cx);
-        self.terminal = None;
-        if self.npm_terminal.is_some() {
-            self.show_terminal_tab(Tab::Npm, window, cx);
+        match self.bottom_tool {
+            Some(BottomTool::Terminal) => self.terminal.as_ref(),
+            Some(BottomTool::Runs) => self.runs.selected()?.terminal(),
+            _ => None,
         }
     }
 
     pub(crate) fn reset_terminals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hide_terminal(window, cx);
+        if matches!(
+            self.bottom_tool,
+            Some(BottomTool::Terminal | BottomTool::Runs | BottomTool::Debugger)
+        ) {
+            self.bottom_tool = None;
+            self.focus.focus(window, cx);
+        }
         self.terminal = None;
-        self.npm_terminal = None;
-        self.terminal_tab = Tab::Shell;
+        self.runs = Default::default();
     }
 
     pub(crate) fn terminal_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
@@ -178,31 +135,54 @@ impl ArtStorm {
 
     pub(crate) fn terminal_panel(&self, theme: Palette, cx: &mut Context<Self>) -> Option<Div> {
         let terminal = self.active_terminal()?.clone();
-        let selected = self.terminal_tab;
-        let tabs = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .when(self.root.is_some(), |tabs| {
-                tabs.child(
-                    button("shell-tab", "Оболочка", "", theme)
-                        .when(selected == Tab::Shell, |tab| tab.bg(theme.selection))
-                        .on_click(cx.listener(|view, _, window, cx| view.show_shell(window, cx))),
+        let status = {
+            let screen = terminal.read(cx).session.screen.lock().unwrap();
+            match &screen.status {
+                Status::Starting => "Запуск оболочки…".to_owned(),
+                Status::Done(message, _) => message.clone(),
+                _ => "Оболочка".to_owned(),
+            }
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .h(relative(0.35))
+                .border_t_1()
+                .border_color(theme.border)
+                .bg(theme.panel)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .min_h(px(32.))
+                        .flex_none()
+                        .child(div().flex_1().truncate().child(status))
+                        .child(
+                            button("close-shell", "Закрыть оболочку", "", theme).on_click(
+                                cx.listener(|view, _, window, cx| {
+                                    view.toggle_terminal(window, cx);
+                                    view.terminal = None;
+                                }),
+                            ),
+                        )
+                        .child(button("hide-terminal", "Скрыть", "", theme).on_click(
+                            cx.listener(|view, _, window, cx| view.toggle_terminal(window, cx)),
+                        )),
                 )
-            })
-            .when(self.npm_terminal.is_some(), |tabs| {
-                tabs.child(
-                    button("npm-tab", "npm", "", theme)
-                        .when(selected == Tab::Npm, |tab| tab.bg(theme.selection))
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.show_terminal_tab(Tab::Npm, window, cx);
-                        })),
-                )
-            });
-        Some(Terminal::panel(terminal, tabs, self, theme, cx))
+                .child(Terminal::surface(terminal, self, theme, cx)),
+        )
     }
 
-    fn focus_terminal(&mut self, focus: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_terminal(
+        &mut self,
+        focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.finish_input_composition(window, cx);
         self.close_picker(window, cx);
         self.dismiss_context_menu(cx);
@@ -216,10 +196,41 @@ impl ArtStorm {
     }
 }
 
+impl Status {
+    fn describe(&self) -> (Phase, &str) {
+        match self {
+            Self::Starting => (Phase::Starting, "Запуск npm…"),
+            Self::Running => (Phase::Running, "Выполняется"),
+            Self::Stopping => (Phase::Stopping, "Остановка…"),
+            Self::Done(message, true) => (Phase::Failed, message),
+            Self::Done(message, false) => (Phase::Finished, message),
+        }
+    }
+}
+
 impl Terminal {
-    pub(crate) fn panel(
+    pub(crate) fn phase(&self) -> Phase {
+        self.session.screen.lock().unwrap().status.describe().0
+    }
+
+    pub(crate) fn status(&self) -> (Phase, String) {
+        let screen = self.session.screen.lock().unwrap();
+        let (phase, message) = screen.status.describe();
+        (phase, message.to_owned())
+    }
+
+    pub(crate) fn stop(&self) {
+        self.session.stop_script();
+    }
+    pub(crate) fn restart(&self) {
+        self.session.restart_script();
+    }
+    pub(crate) fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    pub(crate) fn surface(
         terminal: Entity<Self>,
-        tabs: Div,
         app: &ArtStorm,
         theme: Palette,
         cx: &mut Context<ArtStorm>,
@@ -227,23 +238,6 @@ impl Terminal {
         let view = terminal.read(cx);
         let focus = view.focus.clone();
         let paint_focus = focus.clone();
-        let (script, status, can_stop) = {
-            let screen = view.session.screen.lock().unwrap();
-            let npm = screen.script.is_some();
-            let status = match &screen.status {
-                Status::Starting if npm => "Запуск npm…".to_string(),
-                Status::Starting => "Запуск оболочки…".to_string(),
-                Status::Running if npm => "Выполняется".to_string(),
-                Status::Running => String::new(),
-                Status::Stopping => "Остановка…".to_string(),
-                Status::Done(message) => message.clone(),
-            };
-            (
-                screen.script.clone(),
-                status,
-                matches!(screen.status, Status::Running | Status::Starting),
-            )
-        };
         let layout = terminal.clone();
         let input = terminal.clone();
         let scroll = terminal.clone();
@@ -315,109 +309,29 @@ impl Terminal {
         .size_full();
 
         div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .h(relative(0.35))
-            .border_t_1()
-            .border_color(theme.border)
-            .bg(theme.panel)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_2()
-                    .min_h(px(32.))
-                    .flex_wrap()
-                    .flex_none()
-                    .child(tabs)
-                    .child(div().flex_1().min_w_0())
-                    .when(script.is_some(), |header| {
-                        header
-                            .when(can_stop, |header| {
-                                header.child(
-                                    button(
-                                        "stop-npm",
-                                        "Остановить",
-                                        &app.shortcut(Command::StopNpmScript),
-                                        theme,
-                                    )
-                                    .on_click(cx.listener(
-                                        |view, _, window, cx| {
-                                            view.command(Command::StopNpmScript, window, cx)
-                                        },
-                                    )),
-                                )
-                            })
-                            .child(
-                                button(
-                                    "restart-npm",
-                                    "Запустить снова",
-                                    &app.shortcut(Command::RestartNpmScript),
-                                    theme,
-                                )
-                                .on_click(cx.listener(
-                                    |view, _, window, cx| {
-                                        view.command(Command::RestartNpmScript, window, cx)
-                                    },
-                                )),
-                            )
-                    })
-                    .when(script.is_none(), |header| {
-                        header.child(
-                            button("close-shell", "Закрыть оболочку", "", theme).on_click(
-                                cx.listener(|view, _, window, cx| view.close_shell(window, cx)),
-                            ),
-                        )
-                    })
-                    .child(button("hide-terminal", "Скрыть", "", theme).on_click(
-                        cx.listener(|view, _, window, cx| view.hide_terminal(window, cx)),
-                    )),
+            .track_focus(&focus)
+            .flex_1()
+            .min_h_0()
+            .mx_2()
+            .mb_2()
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, _, window, cx| {
+                    view.focus_terminal(&focus, window, cx);
+                }),
             )
-            .when(script.is_some() || !status.is_empty(), |panel| {
-                let info = match script {
-                    Some(script) => {
-                        format!("npm run {} · {} · {status}", script.name, script.package)
-                    }
-                    None => status,
-                };
-                panel.child(
-                    div()
-                        .px_2()
-                        .pb_1()
-                        .truncate()
-                        .text_color(theme.muted)
-                        .child(info),
-                )
-            })
-            .child(
-                div()
-                    .track_focus(&focus)
-                    .flex_1()
-                    .min_h_0()
-                    .mx_2()
-                    .mb_2()
-                    .overflow_hidden()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, _, window, cx| {
-                            view.focus_terminal(&focus, window, cx);
-                        }),
-                    )
-                    .on_key_down(cx.listener(move |_, event, window, cx| {
-                        input.update(cx, |terminal, cx| terminal.key_down(event, window, cx));
-                    }))
-                    .on_scroll_wheel(cx.listener(
-                        move |_, event: &gpui::ScrollWheelEvent, _, cx| {
-                            let rows =
-                                f32::from(event.delta.pixel_delta(line_height).y / line_height);
-                            scroll.read(cx).scroll(rows.round() as isize);
-                            cx.notify();
-                        },
-                    ))
-                    .child(surface),
+            .on_key_down(cx.listener(move |_, event, window, cx| {
+                input.update(cx, |terminal, cx| terminal.key_down(event, window, cx));
+            }))
+            .on_scroll_wheel(
+                cx.listener(move |_, event: &gpui::ScrollWheelEvent, _, cx| {
+                    let rows = f32::from(event.delta.pixel_delta(line_height).y / line_height);
+                    scroll.read(cx).scroll(rows.round() as isize);
+                    cx.notify();
+                }),
             )
+            .child(surface)
     }
 
     fn scroll(&self, rows: isize) {

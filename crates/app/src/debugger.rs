@@ -17,6 +17,7 @@ use crate::{
     editor::Command,
     project::FileTarget,
     run_config::{NodeConfiguration, RunEnvironment},
+    runs::{Phase, Process},
     ui::{BottomTool, Palette, button},
 };
 use runner::{Action, Event, Frame, Variable};
@@ -42,6 +43,7 @@ pub(super) struct Breakpoint {
     line: usize,
 }
 
+#[derive(Clone)]
 struct Launch {
     entry: PathBuf,
     root: PathBuf,
@@ -70,6 +72,7 @@ pub(crate) fn inspector_port(input: &str) -> Option<u16> {
     value.parse::<u16>().ok().filter(|port| *port != 0)
 }
 
+#[derive(Clone)]
 enum Target {
     Launch(Launch),
     Attach(u16),
@@ -87,7 +90,11 @@ struct Session {
 pub(crate) struct Debugger {
     verified: BTreeSet<Breakpoint>,
     session: Option<Session>,
-    last_port: Option<u16>,
+    target: Option<Target>,
+    root: Option<PathBuf>,
+    output_scroll: gpui::ScrollHandle,
+    restart: bool,
+    failed: bool,
     frames: Vec<Frame>,
     variables: Vec<Variable>,
     pause: Option<u64>,
@@ -101,6 +108,67 @@ pub(crate) struct Debugger {
 }
 
 impl Debugger {
+    pub(crate) fn is_attach_target(&self) -> bool {
+        matches!(self.target, Some(Target::Attach(_)))
+    }
+
+    pub(crate) fn phase(&self) -> Phase {
+        match &self.session {
+            None if self.failed => Phase::Failed,
+            None => Phase::Finished,
+            Some(_) if self.stopping => Phase::Stopping,
+            Some(_) if self.pause.is_some() => Phase::Paused,
+            Some(session) if !session.ready => Phase::Starting,
+            Some(_) => Phase::Running,
+        }
+    }
+
+    pub(crate) fn status(&self) -> &str {
+        &self.status
+    }
+
+    pub(crate) fn stop(&mut self, restart: bool) {
+        if !self.running() {
+            return;
+        }
+        self.stopping = true;
+        self.restart = restart;
+        self.send(Action::Stop);
+        self.status = if self.attached() {
+            "Отключение…"
+        } else if restart {
+            "Перезапуск…"
+        } else {
+            "Остановка…"
+        }
+        .into();
+    }
+
+    pub(crate) fn output_panel(&self, id: usize, theme: Palette) -> gpui::Stateful<Div> {
+        let empty = self.output.is_empty();
+        let scroll = &self.output_scroll;
+        if scroll.offset().y + scroll.max_offset().y <= px(1.) {
+            scroll.scroll_to_bottom();
+        }
+        div()
+            .id(("run-output", id))
+            .flex_1()
+            .min_h_0()
+            .px_2()
+            .pb_2()
+            .overflow_y_scroll()
+            .track_scroll(scroll)
+            .font_family(crate::editor::code_font())
+            .text_color(if empty { theme.muted } else { theme.text })
+            .child(if !empty {
+                self.output.clone()
+            } else if self.is_attach_target() {
+                "Вывод остаётся в терминале внешнего процесса".into()
+            } else {
+                "Вывод пока пуст".into()
+            })
+    }
+
     pub fn attached(&self) -> bool {
         self.session
             .as_ref()
@@ -143,7 +211,10 @@ impl ArtStorm {
             line,
         };
         self.breakpoints.toggle(point.clone(), cx);
-        if let Some(session) = &mut self.debugger.session {
+        for debug in self.runs.debuggers_mut() {
+            let Some(session) = &mut debug.session else {
+                continue;
+            };
             if session.root.is_none() {
                 session.root = point.path.parent().map(Path::to_owned);
             }
@@ -157,16 +228,9 @@ impl ArtStorm {
     }
 
     pub(crate) fn open_attach_debugger(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.debugger.session.is_some() {
-            if self.bottom_tool != Some(BottomTool::Debugger) {
-                self.toggle_bottom_tool(BottomTool::Debugger, window, cx);
-            }
-            self.report("Сначала завершите текущую сессию отладки", cx);
-            return;
-        }
         self.show_picker(PickerMode::AttachDebugger, window, cx);
         let query = &mut self.picker.as_mut().unwrap().query;
-        *query = editor_core::Document::new(&self.debugger.last_port.unwrap_or(9229).to_string());
+        *query = editor_core::Document::new(&self.runs.last_port.unwrap_or(9229).to_string());
         query.select(editor_core::Selection {
             anchor: 0,
             head: query.len(),
@@ -189,29 +253,27 @@ impl ArtStorm {
         if self.bottom_tool != Some(BottomTool::Debugger) {
             self.toggle_bottom_tool(BottomTool::Debugger, window, cx);
         }
-        if self.debugger.session.is_some() {
-            return;
-        }
         let root = self
             .root
             .clone()
             .or_else(|| self.tab()?.file.path.parent().map(Path::to_owned));
-        self.debugger.last_port = Some(port);
-        self.debugger.label = Some(format!("127.0.0.1:{port}"));
-        self.begin_debug_session(Target::Attach(port), root, window, cx);
+        self.runs.last_port = Some(port);
+        self.new_debugger(
+            Target::Attach(port),
+            root,
+            format!("Node.js · 127.0.0.1:{port}"),
+            None,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn start_debugger(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.bottom_tool != Some(BottomTool::Debugger) {
             self.toggle_bottom_tool(BottomTool::Debugger, window, cx);
         }
-        if self.debugger.session.is_some() {
-            return;
-        }
         let Some(tab) = self.tab().filter(|tab| supported(&tab.file.path)) else {
-            self.debugger.label = None;
-            self.debugger.status = "Откройте файл TypeScript или JavaScript для отладки".into();
-            cx.notify();
+            self.report("Откройте файл TypeScript или JavaScript для отладки", cx);
             return;
         };
         let entry = tab.file.path.clone();
@@ -245,13 +307,6 @@ impl ArtStorm {
         if self.bottom_tool != Some(BottomTool::Debugger) {
             self.toggle_bottom_tool(BottomTool::Debugger, window, cx);
         }
-        if self.debugger.session.is_some() {
-            self.report(
-                "Остановите текущую отладку перед запуском другой конфигурации",
-                cx,
-            );
-            return;
-        }
         let Some(root) = &self.root else { return };
         let name = config.name.clone();
         self.launch_debugger(Launch::configured(root, config), Some(name), window, cx);
@@ -264,37 +319,94 @@ impl ArtStorm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.debugger.label = label;
-        if self.buffers.iter().any(|tab| {
-            (tab.file.path == launch.entry
-                || cfg!(windows)
-                    && tab
-                        .file
-                        .path
-                        .as_os_str()
-                        .eq_ignore_ascii_case(launch.entry.as_os_str()))
-                && (tab.file.dirty() || tab.saving)
-        }) {
-            self.debugger.output.clear();
-            self.debugger.show_output = false;
-            self.debugger.status = format!(
-                "Сохраните {} перед запуском отладки",
-                crate::project::basename(&launch.entry)
-            );
-            cx.notify();
-            return;
-        }
         let root = launch.root.clone();
-        self.begin_debug_session(Target::Launch(launch), Some(root), window, cx);
+        let entry = launch
+            .entry
+            .strip_prefix(&root)
+            .unwrap_or(&launch.entry)
+            .display()
+            .to_string();
+        let title = format!("Node.js · {entry}");
+        self.new_debugger(Target::Launch(launch), Some(root), title, label, window, cx);
     }
 
-    fn begin_debug_session(
+    fn new_debugger(
         &mut self,
         target: Target,
         root: Option<PathBuf>,
+        title: String,
+        config: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let debug = Debugger {
+            target: Some(target),
+            root,
+            label: Some(
+                config
+                    .clone()
+                    .unwrap_or_else(|| title.trim_start_matches("Node.js · ").to_owned()),
+            ),
+            ..Default::default()
+        };
+        let id = self
+            .runs
+            .add(title, config, Process::Node(Box::new(debug)), cx);
+        self.restart_debugger(id, window, cx);
+    }
+
+    pub(crate) fn show_debugger(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.runs.node != Some(id) {
+            return;
+        }
+        if self.bottom_tool != Some(BottomTool::Debugger) {
+            self.toggle_bottom_tool(BottomTool::Debugger, window, cx);
+        }
+        if self.runs.debugger().pause.is_some() {
+            self.select_debug_frame(self.runs.debugger().frame, window, cx);
+        }
+    }
+
+    pub(crate) fn restart_debugger(
+        &mut self,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(debug) = self.runs.get(id).and_then(|run| run.debug()) else {
+            return;
+        };
+        let Some(target) = debug.target.clone() else {
+            return;
+        };
+        let root = debug.root.clone();
+        let error = match &target {
+            Target::Launch(launch) if self.buffers.iter().any(|tab| {
+                (tab.file.path == launch.entry
+                    || cfg!(windows) && tab.file.path.as_os_str().eq_ignore_ascii_case(launch.entry.as_os_str()))
+                && (tab.file.dirty() || tab.saving)
+            }) => Some(format!("Сохраните {} перед запуском отладки", crate::project::basename(&launch.entry))),
+            Target::Attach(port) if self.runs.debuggers().any(|other|
+                !std::ptr::eq(other,debug) && other.session.is_some() &&
+                    matches!(other.target, Some(Target::Attach(other_port)) if other_port == *port)
+            ) => Some(format!("Отладчик уже подключён к порту {port}")),
+            _ => None,
+        };
+        let debug = self.runs.debug_mut(id).unwrap();
+        if let Some(message) = error {
+            if debug.session.is_none() {
+                debug.failed = true;
+                debug.status = message.clone();
+            }
+            self.report(message, cx);
+            return;
+        }
+        if debug.session.is_some() {
+            // Wait for the worker to release the child and its ports before relaunching.
+            debug.stop(true);
+            cx.notify();
+            return;
+        }
         let attached = matches!(target, Target::Attach(_));
         let points = root
             .as_deref()
@@ -303,44 +415,58 @@ impl ArtStorm {
         let (send, commands) = mpsc::channel();
         let (events, receive) = async_channel::bounded(256);
         let token = Arc::new(());
-        self.debugger.session = Some(Session {
+        debug.session = Some(Session {
             token: token.clone(),
             commands: send,
             root,
             attached,
             ready: false,
         });
-        self.debugger.verified.clear();
-        self.debugger.clear_pause();
-        self.debugger.status = if attached {
+        debug.verified.clear();
+        debug.clear_pause();
+        debug.status = if attached {
             "Подключение к Node.js…"
         } else {
             "Запуск Node.js…"
         }
         .into();
-        self.debugger.output.clear();
-        self.debugger.show_output = false;
-        self.debugger.stopping = false;
+        debug.output.clear();
+        debug.output_scroll = Default::default();
+        debug.show_output = false;
+        debug.stopping = false;
+        debug.failed = false;
+        debug.restart = false;
         let executor = cx.background_executor().clone();
+        let worker = self.run_workers.clone();
         executor
             .clone()
-            .spawn(runner::execute(target, points, commands, events, executor))
+            .spawn(async move {
+                runner::execute(target, points, commands, events, executor).await;
+                drop(worker);
+            })
             .detach();
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(event) = receive.recv().await {
                 let keep = view
                     .update_in(cx, |view, window, cx| {
-                        if view
-                            .debugger
+                        let Some(debug) = view.runs.debug_mut(id) else {
+                            return false;
+                        };
+                        if debug
                             .session
                             .as_ref()
                             .is_none_or(|session| !Arc::ptr_eq(&session.token, &token))
                         {
                             return false;
                         }
-                        view.debug_event(event, window, cx);
+                        let finished = matches!(&event, Event::Finished { .. });
+                        let restart = finished && debug.restart;
+                        view.debug_event(id, event, window, cx);
+                        if restart {
+                            view.restart_debugger(id, window, cx);
+                        }
                         cx.notify();
-                        view.debugger.session.is_some()
+                        !finished
                     })
                     .unwrap_or(false);
                 if !keep {
@@ -352,8 +478,10 @@ impl ArtStorm {
         cx.notify();
     }
 
-    fn debug_event(&mut self, event: Event, window: &Window, cx: &mut Context<Self>) {
-        let debug = &mut self.debugger;
+    fn debug_event(&mut self, id: usize, event: Event, window: &Window, cx: &mut Context<Self>) {
+        let foreground =
+            self.runs.node == Some(id) && self.bottom_tool == Some(BottomTool::Debugger);
+        let debug = self.runs.debug_mut(id).unwrap();
         match event {
             Event::Ready => {
                 if let Some(session) = &mut debug.session {
@@ -384,7 +512,15 @@ impl ArtStorm {
                         })
                     })
                     .unwrap_or(0);
-                self.select_debug_frame(index, window, cx);
+                debug.frame = index;
+                if foreground {
+                    self.select_debug_frame(index, window, cx);
+                } else {
+                    debug.send(Action::Variables {
+                        pause,
+                        frame: index,
+                    });
+                }
             }
             Event::Resumed => {
                 debug.clear_pause();
@@ -413,7 +549,11 @@ impl ArtStorm {
                     debug.output.drain(..start);
                 }
             }
-            Event::Finished(status) => {
+            Event::Finished {
+                message: status,
+                failed,
+            } => {
+                debug.failed = failed;
                 debug.session = None;
                 debug.verified.clear();
                 debug.clear_pause();
@@ -425,7 +565,7 @@ impl ArtStorm {
     }
 
     fn select_debug_frame(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) {
-        let debug = &mut self.debugger;
+        let debug = self.runs.current_debug_mut();
         let Some(pause) = debug.pause else { return };
         let Some(frame) = debug.frames.get(index).cloned() else {
             return;
@@ -455,30 +595,21 @@ impl ArtStorm {
     }
 
     fn debug_step(&mut self, action: Action, cx: &mut Context<Self>) {
-        if self.debugger.pause.is_some() && !self.debugger.busy && !self.debugger.stopping {
-            self.debugger.busy = true;
-            self.debugger.send(action);
+        let debug = self.runs.current_debug_mut();
+        if debug.pause.is_some() && !debug.busy && !debug.stopping {
+            debug.busy = true;
+            debug.send(action);
             cx.notify();
         }
     }
 
     pub(crate) fn stop_debugger(&mut self, cx: &mut Context<Self>) {
-        if !self.debugger.running() {
-            return;
-        }
-        self.debugger.stopping = true;
-        self.debugger.send(Action::Stop);
-        self.debugger.status = if self.debugger.attached() {
-            "Отключение…"
-        } else {
-            "Остановка…"
-        }
-        .into();
+        self.runs.current_debug_mut().stop(false);
         cx.notify();
     }
 
     pub(crate) fn debugger_panel(&self, theme: Palette, cx: &mut Context<Self>) -> Div {
-        let debug = &self.debugger;
+        let debug = self.runs.debugger();
         let frames = debug.frames.iter().enumerate().map(|(index, frame)| {
             let detail = frame.path.as_deref().map_or_else(
                 || "Node.js".into(),
@@ -564,7 +695,9 @@ impl ArtStorm {
                             && !debug.stopping,
                         |bar| {
                             bar.child(button("debug-pause", "Пауза", "", theme).on_click(
-                                cx.listener(|view, _, _, _| view.debugger.send(Action::Pause)),
+                                cx.listener(|view, _, _, _| {
+                                    view.runs.debugger().send(Action::Pause)
+                                }),
                             ))
                         },
                     )
@@ -605,6 +738,11 @@ impl ArtStorm {
                         )
                     })
                     .child(div().flex_1())
+                    .when_some(self.runs.node, |bar, id| {
+                        bar.child(button("debug-runs", "Запуски", "", theme).on_click(
+                            cx.listener(move |view, _, window, cx| view.show_run(id, window, cx)),
+                        ))
+                    })
                     .child(
                         button("debug-hide", "Скрыть", "", theme).on_click(cx.listener(
                             |view, _, window, cx| view.command(Command::Debugger, window, cx),
@@ -662,7 +800,7 @@ impl ArtStorm {
                                         button("debug-vars-tab", "Переменные", "", theme)
                                             .when(!debug.show_output, |tab| tab.bg(theme.selection))
                                             .on_click(cx.listener(|view, _, _, cx| {
-                                                view.debugger.show_output = false;
+                                                view.runs.current_debug_mut().show_output = false;
                                                 cx.notify();
                                             })),
                                     )
@@ -670,7 +808,7 @@ impl ArtStorm {
                                         button("debug-output-tab", "Вывод", "", theme)
                                             .when(debug.show_output, |tab| tab.bg(theme.selection))
                                             .on_click(cx.listener(|view, _, _, cx| {
-                                                view.debugger.show_output = true;
+                                                view.runs.current_debug_mut().show_output = true;
                                                 cx.notify();
                                             })),
                                     ),

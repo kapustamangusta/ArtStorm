@@ -70,7 +70,10 @@ pub(super) enum Event {
     #[serde(skip)]
     Output(String),
     #[serde(skip)]
-    Finished(String),
+    Finished {
+        message: String,
+        failed: bool,
+    },
 }
 
 pub(super) async fn execute(
@@ -81,8 +84,9 @@ pub(super) async fn execute(
     executor: BackgroundExecutor,
 ) {
     let result = run(&target, initial, commands, &events, executor).await;
+    let failed = result.is_err();
     let message = result.unwrap_or_else(|error| format!("{error:#}"));
-    let _ = events.send(Event::Finished(message)).await;
+    let _ = events.send(Event::Finished { message, failed }).await;
 }
 
 fn launch_command(launch: &Launch, node: &std::ffi::OsStr, preload: &Path) -> Result<Command> {
@@ -277,12 +281,17 @@ async fn run(
                 } else if ready {
                     format!("Соединение с Node.js на порту {port} закрыто")
                 } else {
-                    format!(
+                    anyhow::bail!(
                         "Не удалось подключиться к 127.0.0.1:{port}. Проверьте порт и --inspect"
                     )
                 });
             }
-            return Ok(format!("Node.js завершился ({status})"));
+            let message = status.code().map_or_else(
+                || format!("Node.js завершился ({status})"),
+                |code| crate::runs::exit_message(code, status.success()),
+            );
+            ensure!(status.success(), "{message}");
+            return Ok(message);
         }
         ensure!(
             ready || started.elapsed() < Duration::from_secs(15),

@@ -16,6 +16,7 @@ mod quick_fix;
 mod recovery;
 mod refactor;
 mod run_config;
+mod runs;
 mod settings;
 mod terminal;
 mod ui;
@@ -157,11 +158,10 @@ struct ArtStorm {
     find: Option<FindBar>,
     git: Option<git::GitPanel>,
     terminal: Option<gpui::Entity<terminal::Terminal>>,
-    npm_terminal: Option<gpui::Entity<terminal::Terminal>>,
-    terminal_tab: terminal::Tab,
+    runs: runs::Runs,
+    run_workers: async_channel::Sender<()>,
     bottom_tool: Option<ui::BottomTool>,
     tests: vitest::TestPanel,
-    debugger: debugger::Debugger,
     breakpoints: debugger::Breakpoints,
     suggestions: Option<Suggestions>,
     languages: HashMap<ServerKey, LanguageSession>,
@@ -187,7 +187,18 @@ impl ArtStorm {
         breakpoints: debugger::Breakpoints,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Dropping the window disconnects the command channels. Let workers
+        // finish reaping their process groups within GPUI's shutdown timeout.
+        let (run_workers, done) = async_channel::bounded(1);
+        gpui::App::on_app_quit(cx, move |_| {
+            let done = done.clone();
+            async move {
+                let _ = done.recv().await;
+            }
+        })
+        .detach();
         Self {
+            run_workers,
             focus: cx.focus_handle(),
             icon: Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON.to_vec())),
             buffers: Vec::new(),
@@ -218,11 +229,9 @@ impl ArtStorm {
             find: None,
             git: None,
             terminal: None,
-            npm_terminal: None,
-            terminal_tab: terminal::Tab::Shell,
+            runs: Default::default(),
             bottom_tool: None,
             tests: vitest::TestPanel::default(),
-            debugger: debugger::Debugger::default(),
             breakpoints,
             suggestions: None,
             languages: HashMap::new(),

@@ -19,6 +19,7 @@ use crate::{
 pub(crate) enum BottomTool {
     Git,
     Terminal,
+    Runs,
     Diagnostics,
     Tests,
     Debugger,
@@ -203,6 +204,9 @@ impl ArtStorm {
 
     fn run_toolbar(&self, theme: Palette, cx: &mut Context<Self>) -> Div {
         let current = self.run_configurations.current();
+        let target = self.runs.toolbar_target(current);
+        let id = target.map(|r| r.id);
+        let phase = target.map(|r| r.phase(cx));
         let node = matches!(current, Some(crate::run_config::Configuration::Node(_)));
         let label = current.map_or("Конфигурации".to_owned(), |config| {
             if node {
@@ -250,44 +254,30 @@ impl ArtStorm {
                 run_button(
                     "run-stop",
                     "■",
-                    if node {
-                        if self.debugger.attached() {
-                            "Отключиться от Node.js"
-                        } else {
-                            "Остановить отладку Node.js"
-                        }
-                    } else {
-                        "Остановить текущий npm-скрипт"
-                    },
-                    if node {
-                        self.debugger.running()
-                    } else {
-                        self.npm_script_running(cx)
-                    },
+                    "Остановить запуск выбранной конфигурации",
+                    phase.is_some_and(crate::runs::Phase::can_stop),
                     theme,
                 )
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if node {
-                        view.stop_debugger(cx);
-                    } else if view.npm_script_running(cx) {
-                        view.command(Command::StopNpmScript, window, cx);
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if let Some(id) = id {
+                        view.stop_run(id, cx);
                     }
                 })),
             )
-            .when(!node, |bar| {
-                bar.child(
-                    run_button(
-                        "run-restart",
-                        "↻",
-                        "Повторить последний npm-запуск",
-                        self.npm_terminal.is_some(),
-                        theme,
-                    )
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.command(Command::RestartNpmScript, window, cx)
-                    })),
+            .child(
+                run_button(
+                    "run-restart",
+                    "↻",
+                    "Перезапустить выбранную конфигурацию с прежними параметрами",
+                    phase.is_some_and(|p| p != crate::runs::Phase::Stopping),
+                    theme,
                 )
-            })
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if let Some(id) = id {
+                        view.restart_run(id, window, cx);
+                    }
+                })),
+            )
     }
 
     fn tool_rail(&self, theme: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -369,7 +359,30 @@ impl ArtStorm {
                     })),
                 )
             })
-            .when(self.root.is_some() || self.npm_terminal.is_some(), |rail| {
+            .when(
+                self.root.is_some() || self.tab().is_some() || self.runs.selected().is_some(),
+                |rail| {
+                    let active = self.runs.active_count(cx);
+                    let label = if active > 0 {
+                        format!("Запуски {active}")
+                    } else {
+                        "Запуски".into()
+                    };
+                    rail.child(
+                        tool_button(
+                            "runs-tool",
+                            "▶",
+                            &label,
+                            self.bottom_tool == Some(BottomTool::Runs),
+                            theme,
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.command(Command::Runs, window, cx)
+                        })),
+                    )
+                },
+            )
+            .when(self.root.is_some(), |rail| {
                 rail.child(
                     tool_button(
                         "terminal-tool",
@@ -583,6 +596,7 @@ impl ArtStorm {
                 Some(BottomTool::Git) => Some(self.git_panel(theme, cx)),
                 Some(BottomTool::Diagnostics) => Some(self.diagnostics_panel(theme, cx)),
                 Some(BottomTool::Terminal) => self.terminal_panel(theme, cx),
+                Some(BottomTool::Runs) => Some(self.runs_panel(theme, cx)),
                 Some(BottomTool::Tests) => Some(self.tests_panel(theme, cx)),
                 Some(BottomTool::Debugger) => Some(self.debugger_panel(theme, cx)),
                 None => None,

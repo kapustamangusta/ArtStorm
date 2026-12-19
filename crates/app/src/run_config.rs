@@ -462,9 +462,12 @@ impl ArtStorm {
             (self.root.as_deref(), self.run_configurations.current())
         {
             match config {
-                Configuration::Npm(config) => {
-                    self.run_npm_script(config.to_script(root), window, cx)
-                }
+                Configuration::Npm(config) => self.launch_npm(
+                    config.to_script(root),
+                    Some(config.name.clone()),
+                    window,
+                    cx,
+                ),
                 Configuration::Node(config) => self.debug_configuration(config.clone(), window, cx),
             }
         } else {

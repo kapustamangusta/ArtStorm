@@ -255,6 +255,10 @@ pub(crate) enum Command {
     Project,
     Git,
     Terminal,
+    Runs,
+    CycleRun(isize),
+    StopSelectedRun,
+    RestartSelectedRun,
     SelectRunConfiguration,
     NewNodeConfiguration,
     EditNodeConfiguration,
@@ -299,6 +303,9 @@ enum CommandScope {
     Split,
     RunningNpm,
     PreviousNpm,
+    HasRuns,
+    RunningSelection,
+    RestartableSelection,
 }
 
 #[derive(Default)]
@@ -313,6 +320,9 @@ struct CommandContext {
     split: bool,
     running_npm: bool,
     previous_npm: bool,
+    has_runs: bool,
+    running_selection: bool,
+    restartable_selection: bool,
 }
 
 pub(crate) struct PaletteCommand {
@@ -337,6 +347,9 @@ impl PaletteCommand {
             CommandScope::Split => context.split,
             CommandScope::RunningNpm => context.running_npm,
             CommandScope::PreviousNpm => context.previous_npm,
+            CommandScope::HasRuns => context.has_runs,
+            CommandScope::RunningSelection => context.running_selection,
+            CommandScope::RestartableSelection => context.restartable_selection,
         }
     }
 
@@ -424,6 +437,11 @@ commands! {
     Project => ["alt-1"] in "ArtStorm" => Command::Project; "Переключить панель проекта", Global,
     Git => ["ctrl-shift-g"] in "ArtStorm" => Command::Git; "Переключить панель Git", Project,
     Terminal => ["ctrl-shift-j"] in "ArtStorm" => Command::Terminal; "Переключить встроенный терминал", Project,
+    Runs => ["ctrl-shift-u"] in "ArtStorm" => Command::Runs; "Переключить панель запусков", Global,
+    PreviousRun => ["alt-pageup"] in "ArtStorm && !PickerInput" => Command::CycleRun(-1); "Предыдущий запуск в списке", HasRuns,
+    NextRun => ["alt-pagedown"] in "ArtStorm && !PickerInput" => Command::CycleRun(1); "Следующий запуск в списке", HasRuns,
+    StopSelectedRun => [] in "ArtStorm" => Command::StopSelectedRun; "Остановить выбранный запуск или отключить отладчик", RunningSelection,
+    RestartSelectedRun => [] in "ArtStorm" => Command::RestartSelectedRun; "Перезапустить выбранный запуск или подключиться снова", RestartableSelection,
     SelectRunConfiguration => [] in "ArtStorm" => Command::SelectRunConfiguration; "Выбрать конфигурацию запуска", Project,
     NewNodeConfiguration => [] in "ArtStorm" => Command::NewNodeConfiguration; "Создать конфигурацию отладки Node.js", Project,
     EditNodeConfiguration => ["f4"] in "ArtStorm && PickerInput" => Command::EditNodeConfiguration,
@@ -527,7 +545,10 @@ impl ArtStorm {
             project: self.root.is_some(),
             split: self.panes.len() > 1,
             running_npm: false,
-            previous_npm: self.npm_terminal.is_some(),
+            previous_npm: self.runs.npm.is_some(),
+            has_runs: self.runs.selected().is_some(),
+            running_selection: false,
+            restartable_selection: false,
         }
     }
 
@@ -544,7 +565,10 @@ impl ArtStorm {
     }
 
     fn palette_context(&self, cx: &Context<Self>) -> CommandContext {
+        let phase = self.runs.selected().map(|run| run.phase(cx));
         CommandContext {
+            running_selection: phase.is_some_and(crate::runs::Phase::can_stop),
+            restartable_selection: phase.is_some_and(|phase| phase != crate::runs::Phase::Stopping),
             running_npm: self.npm_script_running(cx),
             ..self.command_context()
         }
@@ -848,6 +872,22 @@ impl ArtStorm {
             }
             Command::Git => self.toggle_git(window, cx),
             Command::Terminal => self.toggle_terminal(window, cx),
+            Command::Runs => self.toggle_runs(window, cx),
+            Command::CycleRun(direction) => {
+                if let Some(id) = self.runs.neighbor(direction) {
+                    self.show_run(id, window, cx);
+                }
+            }
+            Command::StopSelectedRun => {
+                if let Some(run) = self.runs.selected() {
+                    self.stop_run(run.id, cx);
+                }
+            }
+            Command::RestartSelectedRun => {
+                if let Some(run) = self.runs.selected() {
+                    self.restart_run(run.id, window, cx);
+                }
+            }
             Command::SelectRunConfiguration => {
                 self.open_picker(PickerMode::RunConfigurations, window, cx)
             }
@@ -1619,7 +1659,7 @@ impl ArtStorm {
             version: document.version(),
             tab_id,
             breakpoint_gutter: debug_path.is_some(),
-            paused_line: debug_path.and_then(|path| self.debugger.paused_line(path)),
+            paused_line: debug_path.and_then(|path| self.runs.debugger().paused_line(path)),
         };
         let diagnostics = diagnostics
             .iter()
@@ -1728,8 +1768,10 @@ impl ArtStorm {
                 number,
                 fold,
                 npm,
-                breakpoint: debug_path
-                    .and_then(|path| self.breakpoints.marker(path, line + 1, &self.debugger)),
+                breakpoint: debug_path.and_then(|path| {
+                    self.breakpoints
+                        .marker(path, line + 1, self.runs.debugger())
+                }),
                 selections: Vec::new(),
                 carets: Vec::new(),
                 matches: Vec::new(),
@@ -1890,6 +1932,12 @@ mod tests {
         };
         let editor = InputSurface::Editor(0);
         assert_eq!(matching_actions(editor, "alt-s"), ["artstorm::Save"]);
+        assert_eq!(matching_actions(editor, "ctrl-shift-u"), ["artstorm::Runs"]);
+        assert_eq!(
+            matching_actions(editor, "alt-pagedown"),
+            ["artstorm::NextRun"]
+        );
+        assert!(matching_actions(InputSurface::Picker, "alt-pagedown").is_empty());
         assert!(matching_actions(editor, "ctrl-s").is_empty());
         assert!(matching_actions(editor, "ctrl-z").is_empty());
         assert_eq!(
