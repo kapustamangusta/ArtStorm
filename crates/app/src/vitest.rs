@@ -5,6 +5,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::{collections::HashSet, path::PathBuf};
 
 use gpui::{Context, Div, FontWeight, Hsla, Window, div, prelude::*, px, relative, uniform_list};
 
@@ -21,7 +22,10 @@ use runner::{Finished, Target};
 pub(crate) struct TestPanel {
     running: Option<Arc<AtomicBool>>,
     result: Option<Finished>,
-    target: Option<Target>,
+    package: Option<PathBuf>,
+    progress: Option<(usize, usize)>,
+    collapsed: HashSet<usize>,
+    scroll: gpui::UniformListScrollHandle,
     selected: Option<usize>,
     failed_only: bool,
     show_log: bool,
@@ -47,6 +51,59 @@ impl TestPanel {
             .map_or(&[], |report| report.rows.as_slice())
     }
 
+    pub(crate) fn can_rerun_failed(&self) -> bool {
+        self.running.is_none()
+            && self
+                .result
+                .as_ref()
+                .and_then(|r| r.report.as_ref())
+                .is_some_and(|report| report.counts.failed > 0 || report.collection_errors > 0)
+    }
+
+    fn visible_indices(&self) -> Vec<usize> {
+        let mut hidden_below = None;
+        let mut indices = Vec::new();
+        for (index, row) in self.rows().iter().enumerate() {
+            if hidden_below.is_some_and(|depth| row.depth > depth) {
+                continue;
+            }
+            hidden_below = None;
+            if self.failed_only && row.status != Status::Failed {
+                continue;
+            }
+            indices.push(index);
+            if self.collapsed.contains(&index) {
+                hidden_below = Some(row.depth);
+            }
+        }
+        indices
+    }
+
+    fn toggle_group(&mut self, index: usize) {
+        if self.collapsed.remove(&index) {
+            return;
+        }
+        self.collapsed.insert(index);
+        if self.selected.is_some_and(|selected| {
+            selected > index
+                && self.rows()[index + 1..=selected]
+                    .iter()
+                    .all(|row| row.depth > self.rows()[index].depth)
+        }) {
+            self.selected = Some(index);
+        }
+    }
+
+    fn reveal_selected(&self) {
+        if let Some(selected) = self.selected
+            && let Some(index) = self.visible_indices().iter().position(|&i| i == selected)
+        {
+            // Keep some of the path above the selected failure visible.
+            self.scroll
+                .scroll_to_item(index, gpui::ScrollStrategy::Center);
+        }
+    }
+
     fn select_default(&mut self) {
         self.selected = self
             .rows()
@@ -62,6 +119,11 @@ impl TestPanel {
 
     fn summary(&self) -> String {
         if let Some(cancelled) = &self.running {
+            if !cancelled.load(Ordering::Acquire)
+                && let Some((index, total)) = self.progress
+            {
+                return format!("Повтор упавших · Файл {index} из {total}");
+            }
             return if cancelled.load(Ordering::Acquire) {
                 "Остановка…"
             } else {
@@ -72,6 +134,14 @@ impl TestPanel {
         let Some(finished) = &self.result else {
             return "Тесты ещё не запускались".into();
         };
+        if finished.report.is_some() && (finished.stopped || finished.error.is_some()) {
+            let reason = if finished.stopped {
+                "Остановлено"
+            } else {
+                "Сбой запуска"
+            };
+            return format!("{reason} · Показаны предыдущие результаты");
+        }
         if finished.stopped {
             return "Запуск остановлен".into();
         }
@@ -89,6 +159,9 @@ impl TestPanel {
             "Пройдено {} · Упало {} · Пропущено {}",
             counts.passed, counts.failed, counts.skipped,
         );
+        if report.collection_errors > 0 {
+            summary.push_str(&format!(" · Ошибок сбора {}", report.collection_errors));
+        }
         if counts.pending > 0 {
             summary.push_str(&format!(" · Не завершено {}", counts.pending));
         }
@@ -128,21 +201,35 @@ impl ArtStorm {
             .tests
             .selected
             .and_then(|index| self.tests.rows().get(index))
+            .filter(|row| row.name.is_some())
             .map(|row| (row.file.clone(), row.name.clone()));
         self.tests.running = Some(cancelled.clone());
-        self.tests.result = None;
-        self.tests.selected = None;
+        self.tests.progress = None;
         self.tests.show_log = false;
         let stop = cancelled.clone();
         let executor = cx.background_executor().clone();
+        let (progress, updates) = async_channel::unbounded();
         let work = executor.clone().spawn(async move {
             let target = target
                 .unwrap_or_else(|| Target::all(crate::project::node_package(&root, &directory)));
-            let outcome = runner::execute(&root, &target, &stop, executor).await;
-            (target, outcome)
+            let outcome = runner::execute(&root, &target, &stop, executor, progress).await;
+            (target.package, outcome)
         });
         cx.spawn_in(window, async move |view, cx| {
-            let (target, outcome) = work.await;
+            while let Ok(progress) = updates.recv().await {
+                let _ = view.update_in(cx, |view, _, cx| {
+                    let panel = &mut view.tests;
+                    if panel
+                        .running
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &cancelled))
+                    {
+                        panel.progress = Some(progress);
+                        cx.notify();
+                    }
+                });
+            }
+            let (package, mut outcome) = work.await;
             let _ = view.update_in(cx, |view, _, cx| {
                 let panel = &mut view.tests;
                 if panel
@@ -153,19 +240,34 @@ impl ArtStorm {
                     return;
                 }
                 panel.running = None;
-                panel.target = Some(target);
+                panel.progress = None;
                 panel.show_log = outcome.report.is_none() || outcome.error.is_some();
+                if outcome.report.is_none() {
+                    // A stopped or incomplete retry must leave the previous
+                    // tree and its original package available for another try.
+                    outcome.report = panel.result.take().and_then(|previous| previous.report);
+                    panel.result = Some(outcome);
+                    cx.notify();
+                    return;
+                }
+                panel.package = Some(package);
                 panel.result = Some(outcome);
+                panel.collapsed.clear();
+                panel.scroll = Default::default();
+                if !panel.can_rerun_failed() {
+                    panel.failed_only = false;
+                }
                 panel.selected = selection.and_then(|(file, name)| {
                     panel.rows().iter().position(|row| {
                         row.file == file
                             && row.name == name
-                            && (!panel.failed_only || row.status == Status::Failed)
+                            && (!panel.can_rerun_failed() || row.status == Status::Failed)
                     })
                 });
                 if panel.selected.is_none() {
                     panel.select_default();
                 }
+                panel.reveal_selected();
                 cx.notify();
             });
         })
@@ -173,21 +275,23 @@ impl ArtStorm {
         cx.notify();
     }
 
+    pub(crate) fn rerun_failed_tests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = &self.tests;
+        if panel.can_rerun_failed()
+            && let Some(package) = &panel.package
+            && let Some(target) = Target::failed(package.clone(), panel.rows())
+        {
+            self.start_tests(Some(target), window, cx);
+        }
+    }
+
     fn rerun_selected_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let panel = &self.tests;
-        let Some(row) = panel.selected.and_then(|index| panel.rows().get(index)) else {
-            return;
-        };
-        let Some(target) = &panel.target else { return };
-        self.start_tests(
-            Some(Target {
-                package: target.package.clone(),
-                file: Some(row.file.clone()),
-                name: row.name.clone(),
-            }),
-            window,
-            cx,
-        );
+        if let (Some(package), Some(index)) = (&panel.package, panel.selected)
+            && let Some(target) = Target::selected(package.clone(), panel.rows(), index)
+        {
+            self.start_tests(Some(target), window, cx);
+        }
     }
 
     fn open_test_source(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -212,13 +316,7 @@ impl ArtStorm {
     pub(crate) fn tests_panel(&self, theme: Palette, cx: &mut Context<Self>) -> Div {
         let panel = &self.tests;
         let entity = cx.entity();
-        let indices: Vec<_> = panel
-            .rows()
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| !panel.failed_only || row.status == Status::Failed)
-            .map(|(index, _)| index)
-            .collect();
+        let indices = panel.visible_indices();
         let empty = indices.is_empty();
         let results = uniform_list("vitest-results", indices.len(), move |range, _, cx| {
             let view = entity.read(cx);
@@ -227,13 +325,18 @@ impl ArtStorm {
                     let index = indices[item];
                     let row = &view.tests.rows()[index];
                     let entity = entity.clone();
+                    let toggle = entity.clone();
+                    let collapsed = view.tests.collapsed.contains(&index);
+                    let group = row.name.is_none() && row.tests > 0;
+                    let row_is_suite = row.depth > 0;
                     div()
                         .id(("vitest-result", index))
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .w_full()
                         .h(px(26.))
-                        .pl(px(if row.name.is_some() { 22. } else { 8. }))
+                        .pl(px(6. + row.depth.min(8) as f32 * 13.))
+                        .gap_1()
                         .pr_2()
                         .cursor_pointer()
                         .aria_label(format!("{} · {}", row.status.label(), row.title))
@@ -241,6 +344,32 @@ impl ArtStorm {
                             line.bg(theme.selection)
                         })
                         .hover(move |style| style.bg(theme.hover))
+                        .when(group, |line| {
+                            line.child(
+                                div()
+                                    .id(("vitest-expand", index))
+                                    .w(px(15.))
+                                    .h_full()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .aria_label(if collapsed {
+                                        "Развернуть"
+                                    } else {
+                                        "Свернуть"
+                                    })
+                                    .text_color(theme.muted)
+                                    .child(if collapsed { "▸" } else { "▾" })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        toggle.update(cx, |view, cx| {
+                                            view.tests.toggle_group(index);
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                        })
                         .child(
                             div()
                                 .w(px(14.))
@@ -263,7 +392,16 @@ impl ArtStorm {
                                 })
                                 .child(row.title.clone()),
                         )
-                        .when_some(row.duration, |line, duration| {
+                        .when(group, |line| {
+                            line.child(
+                                div()
+                                    .flex_none()
+                                    .text_color(theme.muted)
+                                    .text_size(px(11.))
+                                    .child(format!("({})", row.tests)),
+                            )
+                        })
+                        .when_some(row.duration.filter(|_| !group), |line, duration| {
                             line.child(
                                 div()
                                     .flex_none()
@@ -276,7 +414,11 @@ impl ArtStorm {
                                 view.tests.selected = Some(index);
                                 view.tests.show_log = false;
                                 if event.click_count() == 2 {
-                                    view.open_test_source(window, cx);
+                                    if group && row_is_suite {
+                                        view.tests.toggle_group(index);
+                                    } else {
+                                        view.open_test_source(window, cx);
+                                    }
                                 }
                                 cx.notify();
                             });
@@ -286,7 +428,8 @@ impl ArtStorm {
         })
         .flex_1()
         .min_h_0()
-        .w_full();
+        .w_full()
+        .track_scroll(&panel.scroll);
 
         let running = panel.running.is_some();
         let actions = div()
@@ -317,6 +460,16 @@ impl ArtStorm {
                         view.command(Command::RunTests, window, cx)
                     }))
             })
+            .when(panel.can_rerun_failed(), |bar| {
+                bar.child(
+                    button("vitest-rerun-failed", "↻ Повторить упавшие", "", theme)
+                        .aria_label("Повторить все упавшие тесты Vitest")
+                        .text_color(theme.error)
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.command(Command::RerunFailedTests, window, cx)
+                        })),
+                )
+            })
             .when(!running && panel.selected.is_some(), |bar| {
                 bar.child(
                     button("vitest-rerun", "Повторить выбор", "", theme).on_click(
@@ -331,12 +484,15 @@ impl ArtStorm {
                         .on_click(cx.listener(|view, _, _, cx| {
                             let panel = &mut view.tests;
                             panel.failed_only = !panel.failed_only;
+                            panel.collapsed.clear();
+                            panel.scroll = Default::default();
                             if panel
                                 .selected
                                 .is_none_or(|index| panel.rows()[index].status != Status::Failed)
                             {
                                 panel.select_default();
                             }
+                            panel.reveal_selected();
                             cx.notify();
                         })),
                 )
@@ -497,6 +653,20 @@ impl ArtStorm {
                             details.child(div().mb_1().text_color(theme.error).child(error.clone()))
                         },
                     )
+                    .when_some(selected.filter(|_| !panel.show_log), |details, row| {
+                        let label = if let Some(name) = &row.name {
+                            name.clone()
+                        } else {
+                            format!("{} · Тестов {}", row.title, row.tests)
+                        };
+                        details.child(
+                            div()
+                                .mb_1()
+                                .text_color(theme.text)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(label),
+                        )
+                    })
                     .child(div().child(text.to_owned())),
             )
     }
@@ -507,5 +677,89 @@ fn test_color(status: Status, theme: Palette) -> Hsla {
         Status::Passed => theme.syntax(editor_language::HighlightKind::String),
         Status::Failed => theme.error,
         Status::Skipped | Status::Pending => theme.muted,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::BTreeSet, path::Path};
+
+    fn panel() -> TestPanel {
+        let data = serde_json::json!({"success": false, "testResults": [{
+            "name": "cart.test.ts", "status": "failed", "assertionResults":[
+                {"ancestorTitles":["cart","tax"],"title":"USD","fullName":"cart tax USD","status":"passed","duration":2},
+                {"ancestorTitles":["cart","tax"],"title":"EUR","fullName":"cart tax EUR","status":"failed","duration":3},
+                {"ancestorTitles":["cart","order"],"title":"USD","fullName":"cart order USD","status":"skipped"},
+                {"title":"plain","fullName":"plain","status":"passed"}
+            ]
+        }]});
+        let root = Path::new("pkg");
+        let report = report::parse(
+            &serde_json::to_vec(&data).unwrap(),
+            root,
+            root,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let mut panel = TestPanel::default();
+        panel.result = Some(Finished {
+            report: Some(report),
+            ..Default::default()
+        });
+        panel
+    }
+
+    #[test]
+    fn tree_counts_leaves_only_and_keeps_failed_ancestors() {
+        let mut panel = panel();
+        let rows = panel.rows();
+        assert_eq!(
+            rows.iter().map(|r| r.depth).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 3, 2, 3, 1]
+        );
+        assert_eq!((rows[0].tests, rows[1].tests, rows[2].tests), (4, 3, 2));
+        assert_eq!(rows[1].duration, Some(5.));
+        assert!(rows[5].status == Status::Skipped);
+        assert!(panel.can_rerun_failed());
+        assert_eq!(panel.summary(), "Пройдено 2 · Упало 1 · Пропущено 1");
+        panel.failed_only = true;
+        panel.select_default();
+        assert_eq!(panel.visible_indices(), [0, 1, 2, 4]);
+        assert_eq!(panel.selected, Some(4));
+        panel.toggle_group(2);
+        assert_eq!(panel.selected, Some(2));
+        assert_eq!(panel.visible_indices(), [0, 1, 2]);
+        assert!(panel.can_rerun_failed());
+        panel.toggle_group(0);
+        assert_eq!(panel.visible_indices(), [0]);
+        panel.toggle_group(0);
+        panel.failed_only = false;
+        assert_eq!(panel.visible_indices(), [0, 1, 2, 5, 6, 7]);
+    }
+
+    #[test]
+    fn filtered_report_excludes_unrequested_skips_and_combines_files() {
+        let root = Path::new("pkg");
+        let parse = |file: &str, name: &str| {
+            let data = serde_json::json!({"success": true, "testResults": [{
+                "name":file, "status":"passed", "assertionResults":[
+                    {"title":"fix","fullName":"fix","status":"passed"},
+                    {"title":"skip","fullName":"skip","status":"skipped"}
+                ]
+            }]});
+            report::parse(
+                &serde_json::to_vec(&data).unwrap(),
+                root,
+                root,
+                &BTreeSet::from([name.into()]),
+            )
+        };
+        let mut report = parse("one.ts", "fix").unwrap();
+        report.append(parse("two.ts", "skip").unwrap());
+        assert_eq!(report.rows.len(), 4);
+        assert_eq!((report.counts.passed, report.counts.skipped), (1, 1));
+        assert!(report.rows[2].status == Status::Skipped);
+        assert!(parse("one.ts", "removed").is_err());
     }
 }

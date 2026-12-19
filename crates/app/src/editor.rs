@@ -279,6 +279,7 @@ pub(crate) enum Command {
     Diagnostics,
     Tests,
     RunTests,
+    RerunFailedTests,
     Debugger,
     StartDebugger,
     AttachDebugger,
@@ -301,6 +302,7 @@ enum CommandScope {
     Folding,
     Project,
     Split,
+    FailedTests,
     RunningNpm,
     PreviousNpm,
     HasRuns,
@@ -318,6 +320,7 @@ struct CommandContext {
     rename: bool,
     project: bool,
     split: bool,
+    failed_tests: bool,
     running_npm: bool,
     previous_npm: bool,
     has_runs: bool,
@@ -345,6 +348,7 @@ impl PaletteCommand {
             CommandScope::Folding => context.language.is_some_and(Language::folds_braces),
             CommandScope::Project => context.project,
             CommandScope::Split => context.split,
+            CommandScope::FailedTests => context.failed_tests,
             CommandScope::RunningNpm => context.running_npm,
             CommandScope::PreviousNpm => context.previous_npm,
             CommandScope::HasRuns => context.has_runs,
@@ -467,6 +471,7 @@ commands! {
     Diagnostics => ["ctrl-shift-m"] in "ArtStorm" => Command::Diagnostics; "Диагностика текущего файла", File,
     Tests => [] in "ArtStorm" => Command::Tests; "Переключить панель тестов", Project,
     RunTests => [] in "ArtStorm" => Command::RunTests; "Запустить Vitest", Project,
+    RerunFailedTests => [] in "ArtStorm" => Command::RerunFailedTests; "Повторить все упавшие тесты Vitest", FailedTests,
     Debugger => [] in "ArtStorm" => Command::Debugger; "Переключить панель отладки Node.js", Global,
     StartDebugger => ["shift-f9"] in "ArtStorm" => Command::StartDebugger; "Отладить текущий файл в Node.js", File,
     AttachDebugger => [] in "ArtStorm" => Command::AttachDebugger; "Подключиться к процессу Node.js (Attach to Process)", Global,
@@ -544,6 +549,7 @@ impl ArtStorm {
             rename: capabilities.is_some_and(|capabilities| capabilities.rename),
             project: self.root.is_some(),
             split: self.panes.len() > 1,
+            failed_tests: self.tests.can_rerun_failed(),
             running_npm: false,
             previous_npm: self.runs.npm.is_some(),
             has_runs: self.runs.selected().is_some(),
@@ -927,6 +933,7 @@ impl ArtStorm {
             }
             Command::Tests => {}
             Command::RunTests => self.run_tests(window, cx),
+            Command::RerunFailedTests => self.rerun_failed_tests(window, cx),
             Command::Debugger => {
                 self.toggle_bottom_tool(crate::ui::BottomTool::Debugger, window, cx)
             }

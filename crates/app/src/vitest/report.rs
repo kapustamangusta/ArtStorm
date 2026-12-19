@@ -1,6 +1,9 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use editor_language::lsp;
 use editor_workspace::dunce_path;
 use serde::Deserialize;
@@ -23,6 +26,15 @@ impl Status {
         }
     }
 
+    fn include(&mut self, status: Self) {
+        *self = match (*self, status) {
+            (Self::Failed, _) | (_, Self::Failed) => Self::Failed,
+            (Self::Pending, _) | (_, Self::Pending) => Self::Pending,
+            (Self::Passed, _) | (_, Self::Passed) => Self::Passed,
+            _ => Self::Skipped,
+        };
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Passed => "Пройден",
@@ -40,7 +52,11 @@ pub(super) struct Source {
     pub column: usize,
 }
 
+// Preorder: a file has depth zero, a suite has no test name, and its
+// subtree ends at the next row with the same or a smaller depth.
 pub(super) struct Row {
+    pub depth: usize,
+    pub tests: usize,
     pub file: PathBuf,
     pub name: Option<String>,
     pub title: String,
@@ -58,10 +74,30 @@ pub(super) struct Counts {
     pub pending: usize,
 }
 
+impl Row {
+    pub fn children<'a>(&self, following: &'a [Row]) -> impl Iterator<Item = &'a Row> {
+        let depth = self.depth;
+        following.iter().take_while(move |row| row.depth > depth)
+    }
+}
+
 pub(super) struct Report {
     pub success: bool,
     pub rows: Vec<Row>,
     pub counts: Counts,
+    pub collection_errors: usize,
+}
+
+impl Report {
+    pub fn append(&mut self, other: Self) {
+        self.success &= other.success;
+        self.counts.passed += other.counts.passed;
+        self.counts.failed += other.counts.failed;
+        self.counts.skipped += other.counts.skipped;
+        self.counts.pending += other.counts.pending;
+        self.collection_errors += other.collection_errors;
+        self.rows.extend(other.rows);
+    }
 }
 
 #[derive(Deserialize)]
@@ -100,14 +136,34 @@ struct Position {
     column: usize,
 }
 
-pub(super) fn parse(bytes: &[u8], root: &Path, package: &Path) -> Result<Report> {
+pub(super) fn parse(
+    bytes: &[u8],
+    root: &Path,
+    package: &Path,
+    names: &BTreeSet<String>,
+) -> Result<Report> {
     let raw: JsonReport = serde_json::from_slice(bytes).context("Чтение JSON-отчёта Vitest")?;
     let mut report = Report {
         success: raw.success,
         rows: Vec::new(),
         counts: Counts::default(),
+        collection_errors: 0,
     };
-    for file in raw.test_results {
+    let mut matched = BTreeSet::new();
+    for mut file in raw.test_results {
+        let collection_failed = file.status == "failed" && file.assertion_results.is_empty();
+        // Vitest lists tests excluded by --testNamePattern as skipped.
+        // Keep only the requested results, including genuinely skipped tests.
+        if !names.is_empty() {
+            file.assertion_results.retain(|test| {
+                if names.contains(&test.full_name) {
+                    matched.insert(test.full_name.clone());
+                    true
+                } else {
+                    false
+                }
+            });
+        }
         let path = resolve_path(&file.name, package).unwrap_or_else(|| package.join(&file.name));
         let display = path.strip_prefix(root).unwrap_or(&path);
         let default_location = workspace_file(&path, root).map(|path| Source {
@@ -115,7 +171,10 @@ pub(super) fn parse(bytes: &[u8], root: &Path, package: &Path) -> Result<Report>
             line: 1,
             column: 1,
         });
+        let file_index = report.rows.len();
         let mut file_row = Row {
+            depth: 0,
+            tests: file.assertion_results.len(),
             file: path.clone(),
             name: None,
             title: display.to_string_lossy().into_owned(),
@@ -125,16 +184,14 @@ pub(super) fn parse(bytes: &[u8], root: &Path, package: &Path) -> Result<Report>
                 .or_else(|| default_location.clone()),
             failure: file.message,
         };
-        if file_row.status == Status::Passed
-            && !file.assertion_results.is_empty()
-            && file
-                .assertion_results
-                .iter()
-                .all(|test| Status::from_report(&test.status) == Status::Skipped)
-        {
+        if collection_failed {
+            report.collection_errors += 1;
+        }
+        if file_row.status == Status::Passed && !file.assertion_results.is_empty() {
             file_row.status = Status::Skipped;
         }
         report.rows.push(file_row);
+        let mut ancestors: Vec<usize> = Vec::new();
         for test in file.assertion_results {
             let status = Status::from_report(&test.status);
             match status {
@@ -153,17 +210,44 @@ pub(super) fn parse(bytes: &[u8], root: &Path, package: &Path) -> Result<Report>
                     source
                 })
             });
-            let title = test
-                .ancestor_titles
-                .into_iter()
-                .filter(|name| !name.is_empty())
-                .chain([test.title])
-                .collect::<Vec<_>>()
-                .join(" › ");
+            report.rows[file_index].status.include(status);
+            // The JSON reporter emits tests in suite order. Keep the common
+            // prefix of the previous test's ancestor stack, scoped to this file.
+            let common = ancestors
+                .iter()
+                .zip(&test.ancestor_titles)
+                .take_while(|(index, title)| report.rows[**index].title == **title)
+                .count();
+            ancestors.truncate(common);
+            for title in test.ancestor_titles.into_iter().skip(common) {
+                let index = report.rows.len();
+                report.rows.push(Row {
+                    depth: ancestors.len() + 1,
+                    tests: 0,
+                    file: path.clone(),
+                    name: None,
+                    title,
+                    status: Status::Skipped,
+                    duration: None,
+                    location: None,
+                    failure: String::new(),
+                });
+                ancestors.push(index);
+            }
+            for &index in &ancestors {
+                let suite = &mut report.rows[index];
+                suite.status.include(status);
+                suite.tests += 1;
+                if let Some(duration) = test.duration {
+                    *suite.duration.get_or_insert(0.) += duration;
+                }
+            }
             report.rows.push(Row {
+                depth: ancestors.len() + 1,
+                tests: 1,
                 file: path.clone(),
-                name: Some(test.full_name.trim_start().to_owned()),
-                title,
+                name: Some(test.full_name),
+                title: test.title,
                 status,
                 duration: test.duration,
                 location,
@@ -171,6 +255,10 @@ pub(super) fn parse(bytes: &[u8], root: &Path, package: &Path) -> Result<Report>
             });
         }
     }
+    ensure!(
+        matched.len() == names.len() || report.collection_errors > 0,
+        "Vitest не нашёл часть выбранных тестов. Обновите результаты полным запуском."
+    );
     Ok(report)
 }
 
@@ -240,7 +328,13 @@ mod tests {
                 ]
             }]
         });
-        let report = parse(&serde_json::to_vec(&input).unwrap(), &root, &root).unwrap();
+        let report = parse(
+            &serde_json::to_vec(&input).unwrap(),
+            &root,
+            &root,
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert_eq!(
             (
                 report.counts.passed,

@@ -446,6 +446,7 @@ impl ArtStorm {
                         Diagnostics,
                         Tests,
                         RunTests,
+                        RerunFailedTests,
                         Debugger,
                         StartDebugger,
                         AttachDebugger,
