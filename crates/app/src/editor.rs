@@ -279,6 +279,8 @@ pub(crate) enum Command {
     Diagnostics,
     Tests,
     RunTests,
+    RunVitest,
+    RunJest,
     RerunFailedTests,
     Debugger,
     StartDebugger,
@@ -470,8 +472,10 @@ commands! {
     ToggleFold => ["ctrl-f4"] in "ArtStorm && EditorInput" => Command::ToggleFold; "Свернуть или развернуть блок", Folding,
     Diagnostics => ["ctrl-shift-m"] in "ArtStorm" => Command::Diagnostics; "Диагностика текущего файла", File,
     Tests => [] in "ArtStorm" => Command::Tests; "Переключить панель тестов", Project,
-    RunTests => [] in "ArtStorm" => Command::RunTests; "Запустить Vitest", Project,
-    RerunFailedTests => [] in "ArtStorm" => Command::RerunFailedTests; "Повторить все упавшие тесты Vitest", FailedTests,
+    RunTests => [] in "ArtStorm" => Command::RunTests; "Запустить тесты пакета", Project,
+    RunVitest => [] in "ArtStorm" => Command::RunVitest; "Запустить Vitest", Project,
+    RunJest => [] in "ArtStorm" => Command::RunJest; "Запустить Jest", Project,
+    RerunFailedTests => [] in "ArtStorm" => Command::RerunFailedTests; "Повторить все упавшие тесты", FailedTests,
     Debugger => [] in "ArtStorm" => Command::Debugger; "Переключить панель отладки Node.js", Global,
     StartDebugger => ["shift-f9"] in "ArtStorm" => Command::StartDebugger; "Отладить текущий файл в Node.js", File,
     AttachDebugger => [] in "ArtStorm" => Command::AttachDebugger; "Подключиться к процессу Node.js (Attach to Process)", Global,
@@ -932,7 +936,11 @@ impl ArtStorm {
                 self.toggle_bottom_tool(crate::ui::BottomTool::Tests, window, cx);
             }
             Command::Tests => {}
-            Command::RunTests => self.run_tests(window, cx),
+            Command::RunTests => self.run_tests(None, window, cx),
+            Command::RunVitest => {
+                self.run_tests(Some(crate::testing::Framework::Vitest), window, cx)
+            }
+            Command::RunJest => self.run_tests(Some(crate::testing::Framework::Jest), window, cx),
             Command::RerunFailedTests => self.rerun_failed_tests(window, cx),
             Command::Debugger => {
                 self.toggle_bottom_tool(crate::ui::BottomTool::Debugger, window, cx)

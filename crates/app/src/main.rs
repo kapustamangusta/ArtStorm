@@ -19,10 +19,10 @@ mod run_config;
 mod runs;
 mod settings;
 mod terminal;
+mod testing;
 mod ui;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 mod update;
-mod vitest;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -161,7 +161,7 @@ struct ArtStorm {
     runs: runs::Runs,
     run_workers: async_channel::Sender<()>,
     bottom_tool: Option<ui::BottomTool>,
-    tests: vitest::TestPanel,
+    tests: testing::TestPanel,
     breakpoints: debugger::Breakpoints,
     suggestions: Option<Suggestions>,
     languages: HashMap<ServerKey, LanguageSession>,
@@ -231,7 +231,7 @@ impl ArtStorm {
             terminal: None,
             runs: Default::default(),
             bottom_tool: None,
-            tests: vitest::TestPanel::default(),
+            tests: testing::TestPanel::default(),
             breakpoints,
             suggestions: None,
             languages: HashMap::new(),

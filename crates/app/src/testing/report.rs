@@ -3,6 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use super::framework::Framework;
 use anyhow::{Context as _, Result, ensure};
 use editor_language::lsp;
 use editor_workspace::dunce_path;
@@ -17,8 +18,9 @@ pub(super) enum Status {
 }
 
 impl Status {
-    fn from_report(value: &str) -> Self {
+    fn from_report(value: &str, framework: Framework) -> Self {
         match value {
+            "pending" if framework == Framework::Jest => Self::Skipped,
             "passed" => Self::Passed,
             "failed" => Self::Failed,
             "skipped" | "todo" | "disabled" => Self::Skipped,
@@ -141,8 +143,11 @@ pub(super) fn parse(
     root: &Path,
     package: &Path,
     names: &BTreeSet<String>,
+    framework: Framework,
 ) -> Result<Report> {
-    let raw: JsonReport = serde_json::from_slice(bytes).context("Чтение JSON-отчёта Vitest")?;
+    let label = framework.label();
+    let raw: JsonReport =
+        serde_json::from_slice(bytes).with_context(|| format!("Чтение JSON-отчёта {label}"))?;
     let mut report = Report {
         success: raw.success,
         rows: Vec::new(),
@@ -152,7 +157,7 @@ pub(super) fn parse(
     let mut matched = BTreeSet::new();
     for mut file in raw.test_results {
         let collection_failed = file.status == "failed" && file.assertion_results.is_empty();
-        // Vitest lists tests excluded by --testNamePattern as skipped.
+        // Both runners list tests excluded by --testNamePattern as skipped.
         // Keep only the requested results, including genuinely skipped tests.
         if !names.is_empty() {
             file.assertion_results.retain(|test| {
@@ -178,7 +183,7 @@ pub(super) fn parse(
             file: path.clone(),
             name: None,
             title: display.to_string_lossy().into_owned(),
-            status: Status::from_report(&file.status),
+            status: Status::from_report(&file.status, framework),
             duration: None,
             location: stack_source(&file.message, root, package)
                 .or_else(|| default_location.clone()),
@@ -193,7 +198,7 @@ pub(super) fn parse(
         report.rows.push(file_row);
         let mut ancestors: Vec<usize> = Vec::new();
         for test in file.assertion_results {
-            let status = Status::from_report(&test.status);
+            let status = Status::from_report(&test.status, framework);
             match status {
                 Status::Passed => report.counts.passed += 1,
                 Status::Failed => report.counts.failed += 1,
@@ -257,7 +262,7 @@ pub(super) fn parse(
     }
     ensure!(
         matched.len() == names.len() || report.collection_errors > 0,
-        "Vitest не нашёл часть выбранных тестов. Обновите результаты полным запуском."
+        "{label} не нашёл часть выбранных тестов. Обновите результаты полным запуском."
     );
     Ok(report)
 }
@@ -304,6 +309,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn jest_pending_and_todo_are_skipped_and_locations_survive() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce_path(temp.path()).unwrap();
+        let file = root.join("example.test.js");
+        fs::write(&file, "").unwrap();
+        let data = serde_json::json!({"success": false, "testResults": [{
+            "name": file, "status": "failed",
+            "assertionResults": [
+                {"ancestorTitles":["cart"],"fullName":"cart tax","title":"tax","status":"failed","failureMessages":["Error\n at check (example.test.js:7:5)"]},
+                {"ancestorTitles":["cart"],"fullName":"cart later","title":"later","status":"pending","duration":null,"location":{"line":12,"column":3}},
+                {"fullName":"later","title":"later","status":"todo"}
+            ]
+        }]});
+        let report = parse(
+            &serde_json::to_vec(&data).unwrap(),
+            &root,
+            &root,
+            &BTreeSet::new(),
+            Framework::Jest,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                report.counts.failed,
+                report.counts.skipped,
+                report.counts.pending
+            ),
+            (1, 2, 0)
+        );
+        assert_eq!(report.rows[2].location.as_ref().unwrap().line, 7);
+        assert_eq!(report.rows[3].location.as_ref().unwrap().line, 12);
+        assert!(Status::from_report("pending", Framework::Vitest) == Status::Pending);
+    }
+
+    #[test]
     fn failed_test_prefers_the_workspace_stack_frame_and_keeps_other_statuses() {
         let temp = tempfile::tempdir().unwrap();
         let root = dunce_path(temp.path()).unwrap();
@@ -333,6 +373,7 @@ mod tests {
             &root,
             &root,
             &BTreeSet::new(),
+            Framework::Vitest,
         )
         .unwrap();
         assert_eq!(

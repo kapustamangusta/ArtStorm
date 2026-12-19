@@ -1,3 +1,4 @@
+mod framework;
 mod report;
 mod runner;
 
@@ -15,6 +16,7 @@ use crate::{
     project::FileTarget,
     ui::{BottomTool, Palette, button},
 };
+pub(crate) use framework::Framework;
 use report::{Row, Status};
 use runner::{Finished, Target};
 
@@ -23,7 +25,8 @@ pub(crate) struct TestPanel {
     running: Option<Arc<AtomicBool>>,
     result: Option<Finished>,
     package: Option<PathBuf>,
-    progress: Option<(usize, usize)>,
+    preferred: Option<Framework>,
+    progress: Option<(Framework, usize, usize)>,
     collapsed: HashSet<usize>,
     scroll: gpui::UniformListScrollHandle,
     selected: Option<usize>,
@@ -38,6 +41,29 @@ impl Drop for TestPanel {
 }
 
 impl TestPanel {
+    fn choose_framework(&mut self, choice: Option<Framework>) {
+        if self.running.is_some() || self.preferred == choice {
+            return;
+        }
+        if choice.is_some()
+            && self
+                .result
+                .as_ref()
+                .is_some_and(|last| last.framework != choice)
+        {
+            *self = Self::default();
+        }
+        self.preferred = choice;
+    }
+
+    fn requested_for(&self, repeat: bool) -> Option<Framework> {
+        if repeat {
+            self.result.as_ref().and_then(|result| result.framework)
+        } else {
+            self.preferred
+        }
+    }
+
     fn stop(&self) {
         if let Some(cancelled) = &self.running {
             cancelled.store(true, Ordering::Release);
@@ -120,7 +146,8 @@ impl TestPanel {
     fn summary(&self) -> String {
         if let Some(cancelled) = &self.running {
             if !cancelled.load(Ordering::Acquire)
-                && let Some((index, total)) = self.progress
+                && let Some((_, index, total)) = self.progress
+                && total > 1
             {
                 return format!("Повтор упавших · Файл {index} из {total}");
             }
@@ -170,7 +197,15 @@ impl TestPanel {
 }
 
 impl ArtStorm {
-    pub(crate) fn run_tests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn run_tests(
+        &mut self,
+        framework: Option<Framework>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if framework.is_some() {
+            self.tests.choose_framework(framework);
+        }
         self.start_tests(None, window, cx);
     }
 
@@ -196,6 +231,8 @@ impl ArtStorm {
                 },
                 |path| path.to_owned(),
             );
+        // Keep retries tied to the package and runner of the displayed report.
+        let requested = self.tests.requested_for(target.is_some());
         let cancelled = Arc::new(AtomicBool::new(false));
         let selection = self
             .tests
@@ -212,7 +249,8 @@ impl ArtStorm {
         let work = executor.clone().spawn(async move {
             let target = target
                 .unwrap_or_else(|| Target::all(crate::project::node_package(&root, &directory)));
-            let outcome = runner::execute(&root, &target, &stop, executor, progress).await;
+            let outcome =
+                runner::execute(&root, &target, requested, &stop, executor, progress).await;
             (target.package, outcome)
         });
         cx.spawn_in(window, async move |view, cx| {
@@ -245,7 +283,14 @@ impl ArtStorm {
                 if outcome.report.is_none() {
                     // A stopped or incomplete retry must leave the previous
                     // tree and its original package available for another try.
-                    outcome.report = panel.result.take().and_then(|previous| previous.report);
+                    if let Some(previous) = panel
+                        .result
+                        .take()
+                        .filter(|previous| previous.report.is_some())
+                    {
+                        outcome.framework = previous.framework;
+                        outcome.report = previous.report;
+                    }
                     panel.result = Some(outcome);
                     cx.notify();
                     return;
@@ -318,7 +363,7 @@ impl ArtStorm {
         let entity = cx.entity();
         let indices = panel.visible_indices();
         let empty = indices.is_empty();
-        let results = uniform_list("vitest-results", indices.len(), move |range, _, cx| {
+        let results = uniform_list("tests-results", indices.len(), move |range, _, cx| {
             let view = entity.read(cx);
             range
                 .map(|item| {
@@ -330,7 +375,7 @@ impl ArtStorm {
                     let group = row.name.is_none() && row.tests > 0;
                     let row_is_suite = row.depth > 0;
                     div()
-                        .id(("vitest-result", index))
+                        .id(("tests-result", index))
                         .flex()
                         .items_center()
                         .w_full()
@@ -347,7 +392,7 @@ impl ArtStorm {
                         .when(group, |line| {
                             line.child(
                                 div()
-                                    .id(("vitest-expand", index))
+                                    .id(("tests-expand", index))
                                     .w(px(15.))
                                     .h_full()
                                     .flex_none()
@@ -432,6 +477,18 @@ impl ArtStorm {
         .track_scroll(&panel.scroll);
 
         let running = panel.running.is_some();
+        let active = if running {
+            panel
+                .progress
+                .map(|(framework, _, _)| framework)
+                .or(panel.preferred)
+        } else {
+            panel.result.as_ref().and_then(|result| result.framework)
+        };
+        let summary = match active {
+            Some(framework) => format!("{} · {}", framework.label(), panel.summary()),
+            None => panel.summary(),
+        };
         let actions = div()
             .flex()
             .flex_wrap()
@@ -444,17 +501,17 @@ impl ArtStorm {
                 div()
                     .px_1()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Vitest"),
+                    .child("Тесты"),
             )
             .child(if running {
-                button("vitest-stop", "■ Остановить", "", theme).on_click(cx.listener(
+                button("tests-stop", "■ Остановить", "", theme).on_click(cx.listener(
                     |view, _, _, cx| {
                         view.tests.stop();
                         cx.notify();
                     },
                 ))
             } else {
-                button("vitest-run", "▶ Запустить", "", theme)
+                button("tests-run", "▶ Запустить", "", theme)
                     .bg(theme.selection)
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.command(Command::RunTests, window, cx)
@@ -462,8 +519,8 @@ impl ArtStorm {
             })
             .when(panel.can_rerun_failed(), |bar| {
                 bar.child(
-                    button("vitest-rerun-failed", "↻ Повторить упавшие", "", theme)
-                        .aria_label("Повторить все упавшие тесты Vitest")
+                    button("tests-rerun-failed", "↻ Повторить упавшие", "", theme)
+                        .aria_label("Повторить все упавшие тесты")
                         .text_color(theme.error)
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.command(Command::RerunFailedTests, window, cx)
@@ -472,14 +529,14 @@ impl ArtStorm {
             })
             .when(!running && panel.selected.is_some(), |bar| {
                 bar.child(
-                    button("vitest-rerun", "Повторить выбор", "", theme).on_click(
+                    button("tests-rerun", "Повторить выбор", "", theme).on_click(
                         cx.listener(|view, _, window, cx| view.rerun_selected_test(window, cx)),
                     ),
                 )
             })
             .when(!panel.rows().is_empty(), |bar| {
                 bar.child(
-                    button("vitest-failures", "Только ошибки", "", theme)
+                    button("tests-failures", "Только ошибки", "", theme)
                         .when(panel.failed_only, |button| button.bg(theme.selection))
                         .on_click(cx.listener(|view, _, _, cx| {
                             let panel = &mut view.tests;
@@ -498,7 +555,7 @@ impl ArtStorm {
                 )
             })
             .child(div().flex_1().min_w_0())
-            .child(button("vitest-hide", "Скрыть", "", theme).on_click(
+            .child(button("tests-hide", "Скрыть", "", theme).on_click(
                 cx.listener(|view, _, window, cx| view.command(Command::Tests, window, cx)),
             ));
 
@@ -514,14 +571,45 @@ impl ArtStorm {
             .child(actions)
             .child(
                 div()
-                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
                     .pb_1()
                     .flex_none()
                     .border_b_1()
                     .border_color(theme.border)
-                    .text_color(theme.muted)
-                    .truncate()
-                    .child(panel.summary()),
+                    .child(
+                        div()
+                            .px_1()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_color(theme.muted)
+                            .child(summary),
+                    )
+                    .children(
+                        [
+                            ("tests-auto", "Авто", None),
+                            ("tests-vitest", "Vitest", Some(Framework::Vitest)),
+                            ("tests-jest", "Jest", Some(Framework::Jest)),
+                        ]
+                        .into_iter()
+                        .map(|(id, label, choice)| {
+                            button(id, label, "", theme)
+                                .h(px(21.))
+                                .text_size(px(12.))
+                                .aria_label(format!("Тесты · {label}"))
+                                .when(panel.preferred == choice, |b| {
+                                    b.bg(theme.selection).text_color(theme.accent)
+                                })
+                                .when(running, |b| b.cursor_default().opacity(0.65))
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.tests.choose_framework(choice);
+                                    cx.notify();
+                                }))
+                        }),
+                    ),
             )
             .child(
                 div()
@@ -541,7 +629,7 @@ impl ArtStorm {
                                 let text = if !panel.rows().is_empty() {
                                     "Нет ошибок в результатах."
                                 } else if running {
-                                    "Vitest выполняет тесты…"
+                                    "Выполняются тесты…"
                                 } else {
                                     "Здесь появятся результаты тестов."
                                 };
@@ -563,7 +651,7 @@ impl ArtStorm {
         let (text, color) = if panel.show_log {
             (
                 if output.trim().is_empty() {
-                    "Нет вывода Vitest."
+                    "Нет вывода тестов."
                 } else {
                     output
                 },
@@ -578,7 +666,7 @@ impl ArtStorm {
             (text, test_color(row.status, theme))
         } else if panel.result.is_none() && panel.running.is_none() {
             (
-                "Запустите Vitest в открытом проекте. Тесты читают сохранённые файлы.",
+                "В режиме «Авто» ArtStorm выберет Vitest или Jest по настройкам пакета. Сохраните изменения перед запуском.",
                 theme.muted,
             )
         } else {
@@ -600,7 +688,7 @@ impl ArtStorm {
                         .gap_1()
                         .flex_none()
                         .child(
-                            button("vitest-details-tab", "Результат", "", theme)
+                            button("tests-details-tab", "Результат", "", theme)
                                 .when(!panel.show_log, |button| button.bg(theme.selection))
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.tests.show_log = false;
@@ -608,7 +696,7 @@ impl ArtStorm {
                                 })),
                         )
                         .child(
-                            button("vitest-output-tab", "Вывод", "", theme)
+                            button("tests-output-tab", "Вывод", "", theme)
                                 .when(panel.show_log, |button| button.bg(theme.selection))
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.tests.show_log = true;
@@ -625,7 +713,7 @@ impl ArtStorm {
                                     source.column,
                                 );
                                 header.child(
-                                    button("vitest-source", &label, "", theme)
+                                    button("tests-source", &label, "", theme)
                                         .text_color(theme.accent)
                                         .aria_label(format!("Открыть исходник {label}"))
                                         .on_click(cx.listener(|view, _, window, cx| {
@@ -638,7 +726,7 @@ impl ArtStorm {
             })
             .child(
                 div()
-                    .id("vitest-details")
+                    .id("tests-details")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -700,6 +788,7 @@ mod tests {
             root,
             root,
             &BTreeSet::new(),
+            Framework::Vitest,
         )
         .unwrap();
         let mut panel = TestPanel::default();
@@ -708,6 +797,24 @@ mod tests {
             ..Default::default()
         });
         panel
+    }
+
+    #[test]
+    fn auto_pins_the_original_runner_for_retries_and_switching_clears_stale_results() {
+        let mut panel = panel();
+        panel.result.as_mut().unwrap().framework = Some(Framework::Jest);
+        assert_eq!(panel.requested_for(false), None);
+        assert_eq!(panel.requested_for(true), Some(Framework::Jest));
+        panel.choose_framework(Some(Framework::Jest));
+        assert!(panel.can_rerun_failed());
+        panel.running = Some(Arc::new(AtomicBool::new(false)));
+        panel.choose_framework(Some(Framework::Vitest));
+        assert_eq!(panel.preferred, Some(Framework::Jest));
+        panel.running = None;
+        panel.choose_framework(Some(Framework::Vitest));
+        assert_eq!(panel.requested_for(false), Some(Framework::Vitest));
+        assert!(panel.rows().is_empty());
+        assert!(!panel.can_rerun_failed());
     }
 
     #[test]
@@ -753,6 +860,7 @@ mod tests {
                 root,
                 root,
                 &BTreeSet::from([name.into()]),
+                Framework::Vitest,
             )
         };
         let mut report = parse("one.ts", "fix").unwrap();

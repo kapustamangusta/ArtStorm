@@ -11,7 +11,10 @@ use std::{
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::BackgroundExecutor;
 
-use super::report::{self, Report, Row, Status};
+use super::{
+    framework::{Framework, Runner},
+    report::{self, Report, Row, Status},
+};
 
 const LOG_LIMIT: u64 = 128 * 1024;
 const REPORT_LIMIT: u64 = 32 * 1024 * 1024;
@@ -65,7 +68,7 @@ impl Target {
                     .or_default()
                     .insert(name.clone());
             } else if row.depth == 0 && row.tests == 0 {
-                // Collection failed before Vitest could report any test names.
+                // Collection failed before the runner could report any test names.
                 files.entry(row.file.clone()).or_default();
             }
         }
@@ -108,41 +111,43 @@ impl Filter {
 
 #[derive(Default)]
 pub(super) struct Finished {
+    pub framework: Option<Framework>,
     pub report: Option<Report>,
     pub log: String,
     pub error: Option<String>,
     pub stopped: bool,
 }
 
-fn find_runner(root: &Path, package: &Path) -> Result<PathBuf> {
-    package.ancestors()
-        .take_while(|path| path.starts_with(root))
-        .map(|path| path.join("node_modules/vitest/vitest.mjs"))
-        .find(|path| path.is_file())
-        .with_context(|| format!(
-            "Vitest не найден для {}. Установите зависимости проекта или добавьте Vitest в пакет.",
-            package.display()
-        ))
-}
-
 pub(super) async fn execute(
     root: &Path,
     target: &Target,
+    requested: Option<Framework>,
     cancelled: &AtomicBool,
     executor: BackgroundExecutor,
-    progress: async_channel::Sender<(usize, usize)>,
+    progress: async_channel::Sender<(Framework, usize, usize)>,
 ) -> Finished {
-    let mut result = Finished::default();
+    let runner = match Runner::find(root, &target.package, requested) {
+        Ok(runner) => runner,
+        Err(error) => {
+            return Finished {
+                framework: requested,
+                error: Some(format!("{error:#}")),
+                ..Default::default()
+            };
+        }
+    };
+    let mut result = Finished {
+        framework: Some(runner.framework),
+        ..Default::default()
+    };
     let mut errors = Vec::new();
     for (index, filter) in target.filters.iter().enumerate() {
         if cancelled.load(Ordering::Acquire) {
             result.stopped = true;
             break;
         }
-        if target.filters.len() > 1 {
-            let _ = progress.try_send((index + 1, target.filters.len()));
-        }
-        let part = execute_run(root, &target.package, filter, cancelled, &executor)
+        let _ = progress.try_send((runner.framework, index + 1, target.filters.len()));
+        let part = execute_run(root, &target.package, &runner, filter, cancelled, &executor)
             .await
             .unwrap_or_else(|error| Finished {
                 error: Some(format!("{error:#}")),
@@ -196,83 +201,65 @@ pub(super) async fn execute(
 async fn execute_run(
     root: &Path,
     package: &Path,
+    runner: &Runner,
     filter: &Filter,
     cancelled: &AtomicBool,
     executor: &BackgroundExecutor,
 ) -> Result<Finished> {
-    let runner = find_runner(root, package)?;
+    let framework = runner.framework;
+    let label = framework.label();
     let work = tempfile::tempdir()?;
     let report_path = work.path().join("report.json");
-    let log_path = work.path().join("vitest.log");
+    let log_path = work.path().join("tests.log");
     let log_file = File::create(&log_path)?;
     let mut command = Command::new(if cfg!(windows) { "node.exe" } else { "node" });
     let pattern = filter.pattern();
-    // Large suites can exceed the Windows command-line limit. Load the
-    // pattern as data in Node before Vitest parses its arguments.
-    let long_pattern = pattern.as_ref().is_some_and(|p| p.len() > 12_000);
-    if long_pattern {
-        let loader = work.path().join("filter.mjs");
-        fs::write(work.path().join("pattern.txt"), pattern.as_ref().unwrap())?;
+    // Do not put the launch gate in node -e or --import: forked Jest
+    // workers inherit process.execArgv and would run the gate themselves.
+    let long_pattern = pattern.as_ref().filter(|p| p.len() > 12_000);
+    if cfg!(windows) || long_pattern.is_some() {
+        let loader = work.path().join("start.mjs");
+        if let Some(pattern) = long_pattern {
+            fs::write(work.path().join("pattern.txt"), pattern)?;
+        }
         fs::write(
             &loader,
-            r#"import { readFileSync } from 'node:fs';
-process.argv.push('--testNamePattern', readFileSync(new URL('./pattern.txt', import.meta.url), 'utf8'));"#,
+            r#"import { existsSync, readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import { setTimeout } from 'node:timers/promises';
+const [, gate] = process.argv.splice(1, 2);
+while (gate && !existsSync(gate)) await setTimeout(10);
+const pattern = new URL('./pattern.txt', import.meta.url);
+if (existsSync(pattern)) process.argv.push('--testNamePattern', readFileSync(pattern, 'utf8'));
+await import(pathToFileURL(process.argv[1]).href);
+"#,
         )?;
-        command.arg("--import").arg(
-            editor_language::lsp::file_uri(&loader).context("Неверный путь к фильтру Vitest")?,
-        );
+        command.arg(loader);
     }
     #[cfg(windows)]
     let job = {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let job = crate::process_job::ProcessJob::new()?;
-        // Vitest can start worker processes immediately. Wait for job assignment first.
-        command
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "-e",
-                r#"
-const { existsSync } = require('node:fs');
-const { pathToFileURL } = require('node:url');
-const gate = process.argv.splice(1, 1)[0];
-const ready = setInterval(() => {
-    if (!existsSync(gate)) return;
-    clearInterval(ready);
-    import(pathToFileURL(process.argv[1]).href).catch(error => {
-        console.error(error);
-        process.exitCode = 1;
-    });
-}, 10);
-"#,
-                "--",
-            ])
-            .arg(job.gate());
+        command.creation_flags(CREATE_NO_WINDOW).arg(job.gate());
         job
     };
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
+        if long_pattern.is_some() {
+            command.arg("");
+        }
     }
+    command.arg(&runner.path);
+    framework.configure(&mut command, &report_path, filter.file.as_deref());
     command
-        .arg(runner)
-        .args([
-            "run",
-            "--reporter=default",
-            "--reporter=json",
-            "--outputFile.json",
-        ])
-        .arg(&report_path)
-        .args(["--includeTaskLocation", "--no-color", "--no-watch"])
         .current_dir(package)
         .stdin(Stdio::null())
         .stdout(log_file.try_clone()?)
         .stderr(log_file);
-    if let Some(file) = &filter.file {
-        command.arg(file.to_string_lossy().replace('\\', "/"));
-    }
-    if let Some(pattern) = pattern.filter(|_| !long_pattern) {
+    if let Some(pattern) = pattern.as_ref().filter(|_| long_pattern.is_none()) {
         command.arg("--testNamePattern").arg(pattern);
     }
 
@@ -310,17 +297,26 @@ const ready = setInterval(() => {
     let log = read_log(&log_path).unwrap_or_default();
     let Some(status) = status else {
         return Ok(Finished {
+            framework: Some(framework),
             report: None,
             log,
             error: None,
             stopped: true,
         });
     };
-    match load_report(&report_path, root, package, status, &filter.names) {
+    match load_report(
+        &report_path,
+        root,
+        package,
+        status,
+        &filter.names,
+        framework,
+    ) {
         Ok(report) => {
             let error = (!status.success() && report.success)
-                .then(|| format!("Vitest завершился с ошибкой ({status}). Подробности в выводе."));
+                .then(|| format!("{label} завершился с ошибкой ({status}). Подробности в выводе."));
             Ok(Finished {
+                framework: Some(framework),
                 report: Some(report),
                 log,
                 error,
@@ -328,9 +324,10 @@ const ready = setInterval(() => {
             })
         }
         Err(error) => Ok(Finished {
+            framework: Some(framework),
             report: None,
             log,
-            error: Some(format!("Нет отчёта Vitest ({status}): {error:#}")),
+            error: Some(format!("Нет отчёта {label} ({status}): {error:#}")),
             stopped: false,
         }),
     }
@@ -342,6 +339,7 @@ fn load_report(
     package: &Path,
     status: ExitStatus,
     names: &BTreeSet<String>,
+    framework: Framework,
 ) -> Result<Report> {
     let mut bytes = Vec::new();
     File::open(path)?
@@ -351,7 +349,7 @@ fn load_report(
     if !status.success() && bytes.is_empty() {
         bail!("Запуск завершился до записи результатов");
     }
-    report::parse(&bytes, root, package, names)
+    report::parse(&bytes, root, package, names, framework)
 }
 
 fn read_log(path: &Path) -> Result<String> {
@@ -416,6 +414,7 @@ mod tests {
             root,
             root,
             &BTreeSet::new(),
+            Framework::Vitest,
         )
         .unwrap()
     }
