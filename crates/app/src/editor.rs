@@ -33,7 +33,7 @@ impl InputSurface {
         match self {
             Self::Find(_) => "ArtStorm WorkspaceInput FindInput",
             Self::Editor(_) => "ArtStorm WorkspaceInput EditorInput",
-            Self::Picker => "ArtStorm WorkspaceInput",
+            Self::Picker => "ArtStorm WorkspaceInput PickerInput",
         }
     }
 
@@ -256,6 +256,9 @@ pub(crate) enum Command {
     Git,
     Terminal,
     SelectRunConfiguration,
+    NewNodeConfiguration,
+    EditNodeConfiguration,
+    PreviousField,
     RunConfiguration,
     RunNpmScript,
     StopNpmScript,
@@ -420,6 +423,9 @@ commands! {
     Git => ["ctrl-shift-g"] in "ArtStorm" => Command::Git; "Переключить панель Git", Project,
     Terminal => ["ctrl-shift-j"] in "ArtStorm" => Command::Terminal; "Переключить встроенный терминал", Project,
     SelectRunConfiguration => [] in "ArtStorm" => Command::SelectRunConfiguration; "Выбрать конфигурацию запуска", Project,
+    NewNodeConfiguration => [] in "ArtStorm" => Command::NewNodeConfiguration; "Создать конфигурацию отладки Node.js", Project,
+    EditNodeConfiguration => ["f4"] in "ArtStorm && PickerInput" => Command::EditNodeConfiguration,
+    PreviousField => ["shift-tab"] in "ArtStorm && PickerInput" => Command::PreviousField,
     RunConfiguration => [] in "ArtStorm" => Command::RunConfiguration; "Запустить выбранную конфигурацию", Project,
     RunNpmScript => [] in "ArtStorm" => Command::RunNpmScript; "Запустить npm-скрипт", Project,
     StopNpmScript => [] in "ArtStorm" => Command::StopNpmScript; "Остановить npm-скрипт", RunningNpm,
@@ -712,6 +718,10 @@ impl ArtStorm {
                     }
                 }
             }
+            Command::PreviousField => self.cycle_node_field(-1, window, cx),
+            Command::Tab if self.picker.as_ref().is_some_and(|p| p.node_form.is_some()) => {
+                self.cycle_node_field(1, window, cx);
+            }
             Command::Enter | Command::Tab => {
                 if let InputSurface::Find(field) = surface {
                     if matches!(command, Command::Enter) {
@@ -774,6 +784,9 @@ impl ArtStorm {
                 }
                 cx.notify();
             }
+            Command::Save if self.picker.as_ref().is_some_and(|p| p.node_form.is_some()) => {
+                self.save_node_configuration(window, cx)
+            }
             Command::Save => self.save_active(window, cx),
             Command::OpenFile => self.choose_path(false, window, cx),
             Command::OpenFolder => self.choose_path(true, window, cx),
@@ -831,6 +844,8 @@ impl ArtStorm {
             Command::SelectRunConfiguration => {
                 self.open_picker(PickerMode::RunConfigurations, window, cx)
             }
+            Command::NewNodeConfiguration => self.open_node_form(false, window, cx),
+            Command::EditNodeConfiguration => self.open_node_form(true, window, cx),
             Command::RunConfiguration => self.launch_run_configuration(window, cx),
             Command::RunNpmScript => self.open_picker(PickerMode::NpmScripts, window, cx),
             Command::StopNpmScript => self.stop_npm_script(cx),
@@ -1115,7 +1130,7 @@ impl ArtStorm {
             InputSurface::Picker => self
                 .picker_layout
                 .as_ref()
-                .filter(|layout| layout.version == self.picker.as_ref().unwrap().query.version()),
+                .filter(|layout| layout.version == self.picker.as_ref().unwrap().input().version()),
             InputSurface::Find(field) => {
                 let field = self.find.as_ref()?.field(field);
                 field
@@ -1486,8 +1501,8 @@ impl ArtStorm {
         let (document, selections, tab_id, viewport, highlights, diagnostics, blocks, collapsed) =
             match surface {
                 InputSurface::Picker => (
-                    &self.picker.as_ref()?.query,
-                    self.picker.as_ref()?.query.selections(),
+                    self.picker.as_ref()?.input(),
+                    self.picker.as_ref()?.input().selections(),
                     None,
                     &mut field_viewport,
                     &[][..],

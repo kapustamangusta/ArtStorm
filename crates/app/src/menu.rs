@@ -550,6 +550,23 @@ impl ArtStorm {
             )
             .shortcut("Enter"),
         ];
+        if matches!(
+            result,
+            PickerResult::RunConfiguration(crate::run_config::Configuration::Node(_))
+        ) {
+            actions.push(
+                MenuItem::new(
+                    "Изменить конфигурацию Node.js",
+                    move |view, window, cx| {
+                        if let Some(picker) = &mut view.picker {
+                            picker.selected = index;
+                            view.command(Command::EditNodeConfiguration, window, cx);
+                        }
+                    },
+                )
+                .shortcut("F4"),
+            );
+        }
         let path = match result {
             PickerResult::File(path) => self.root.as_ref().map(|root| root.join(path)),
             PickerResult::Text(hit) => self.root.as_ref().map(|root| root.join(&hit.path)),

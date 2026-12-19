@@ -35,7 +35,7 @@ pub(crate) struct Palette {
     pub selection: Hsla,
     pub find_match: Hsla,
     pub find_current: Hsla,
-    editor: Hsla,
+    pub(crate) editor: Hsla,
     toolbar: Hsla,
     sidebar: Hsla,
     pub(crate) panel: Hsla,
@@ -202,10 +202,15 @@ impl ArtStorm {
     }
 
     fn run_toolbar(&self, theme: Palette, cx: &mut Context<Self>) -> Div {
-        let label = self
-            .run_configurations
-            .current()
-            .map_or("Конфигурации", |config| config.name.as_str());
+        let current = self.run_configurations.current();
+        let node = matches!(current, Some(crate::run_config::Configuration::Node(_)));
+        let label = current.map_or("Конфигурации".to_owned(), |config| {
+            if node {
+                format!("Node.js · {}", config.name())
+            } else {
+                config.name().to_owned()
+            }
+        });
         div()
             .flex()
             .items_center()
@@ -229,7 +234,11 @@ impl ArtStorm {
                 run_button(
                     "run-start",
                     "▶",
-                    "Запустить выбранную конфигурацию",
+                    if node {
+                        "Отладить выбранную конфигурацию Node.js"
+                    } else {
+                        "Запустить выбранную конфигурацию"
+                    },
                     self.run_config_task.is_none(),
                     theme,
                 )
@@ -241,28 +250,40 @@ impl ArtStorm {
                 run_button(
                     "run-stop",
                     "■",
-                    "Остановить текущий npm-скрипт",
-                    self.npm_script_running(cx),
+                    if node {
+                        "Остановить отладку Node.js"
+                    } else {
+                        "Остановить текущий npm-скрипт"
+                    },
+                    if node {
+                        self.debugger.running()
+                    } else {
+                        self.npm_script_running(cx)
+                    },
                     theme,
                 )
-                .on_click(cx.listener(|view, _, window, cx| {
-                    if view.npm_script_running(cx) {
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if node {
+                        view.stop_debugger(cx);
+                    } else if view.npm_script_running(cx) {
                         view.command(Command::StopNpmScript, window, cx);
                     }
                 })),
             )
-            .child(
-                run_button(
-                    "run-restart",
-                    "↻",
-                    "Повторить последний npm-запуск",
-                    self.npm_terminal.is_some(),
-                    theme,
+            .when(!node, |bar| {
+                bar.child(
+                    run_button(
+                        "run-restart",
+                        "↻",
+                        "Повторить последний npm-запуск",
+                        self.npm_terminal.is_some(),
+                        theme,
+                    )
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.command(Command::RestartNpmScript, window, cx)
+                    })),
                 )
-                .on_click(cx.listener(|view, _, window, cx| {
-                    view.command(Command::RestartNpmScript, window, cx)
-                })),
-            )
+            })
     }
 
     fn tool_rail(&self, theme: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1006,11 +1027,14 @@ impl ArtStorm {
             PickerMode::Text => "Поиск по тексту в проекте".to_owned(),
             PickerMode::NpmScripts => "Запустить npm-скрипт".to_owned(),
             PickerMode::RunConfigurations => "Конфигурации запуска".to_owned(),
+            PickerMode::NodeConfiguration => "Конфигурация отладки Node.js".to_owned(),
             PickerMode::References(_) => {
                 format!("Использования символа ({})", picker.references.len())
             }
             PickerMode::Rename => "Новое имя символа".to_owned(),
         };
+        let show_query = picker.rename.is_none() && picker.node_form.is_none();
+        let show_empty = picker.results.is_empty() && picker.node_form.is_none();
         let fixed_detail = matches!(picker.mode, PickerMode::Commands | PickerMode::Symbols);
         let project_root = self.root.as_deref().or_else(|| {
             self.tab()?
@@ -1035,7 +1059,7 @@ impl ArtStorm {
                             (script.name.clone(), script.package.clone())
                         }
                         PickerResult::RunConfiguration(config) => {
-                            (config.name.clone(), config.detail())
+                            (config.name().to_owned(), config.detail())
                         }
                         PickerResult::NewRunConfiguration(config) => (
                             config.name.clone(),
@@ -1184,6 +1208,13 @@ impl ArtStorm {
                                 div()
                                     .flex()
                                     .gap_1()
+                                    .when(picker.mode == PickerMode::RunConfigurations, |row| {
+                                        row.child(self.node_form_actions(
+                                            picker.selected_node().is_some(),
+                                            theme,
+                                            cx,
+                                        ))
+                                    })
                                     .when(
                                         picker.mode == PickerMode::Rename
                                             && picker.rename.is_none(),
@@ -1209,7 +1240,10 @@ impl ArtStorm {
                                     ),
                             ),
                     )
-                    .when(picker.rename.is_none(), |panel| {
+                    .when_some(picker.node_form.as_deref(), |panel, form| {
+                        panel.child(self.node_form_fields(form, theme, cx))
+                    })
+                    .when(show_query, |panel| {
                         panel.child(
                             div()
                                 .mx_2()
@@ -1227,7 +1261,7 @@ impl ArtStorm {
                             .flex_col()
                             .py_2()
                             .children(results)
-                            .when(picker.results.is_empty(), |element| {
+                            .when(show_empty, |element| {
                                 let message = if picker.mode == PickerMode::Commands {
                                     "Нет команд с таким названием"
                                 } else if picker.mode == PickerMode::Symbols {
@@ -1244,7 +1278,13 @@ impl ArtStorm {
                                 ) {
                                     if picker.task.is_some() {
                                         "Поиск npm-скриптов…"
-                                    } else if picker.npm_scripts.is_empty() {
+                                    } else if picker.mode == PickerMode::RunConfigurations
+                                        && picker.query.is_empty()
+                                    {
+                                        "Создайте конфигурацию с помощью кнопки «+ Node.js»"
+                                    } else if picker.mode == PickerMode::NpmScripts
+                                        && picker.npm_scripts.is_empty()
+                                    {
                                         "В проекте нет доступных npm-скриптов"
                                     } else {
                                         "Нет совпадений"

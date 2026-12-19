@@ -1,5 +1,8 @@
+mod form;
+pub(crate) use form::NodeForm;
+
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     io::Write as _,
     path::{Path, PathBuf},
@@ -13,7 +16,7 @@ use crate::{ArtStorm, PickerMode, PickerResult, npm::Script, settings};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Configuration {
+pub(crate) struct NpmConfiguration {
     pub name: String,
     pub package: String,
     pub script: String,
@@ -21,7 +24,7 @@ pub(crate) struct Configuration {
     pub args: Vec<String>,
 }
 
-impl Configuration {
+impl NpmConfiguration {
     pub fn from_script(root: &Path, script: Script) -> Result<Self> {
         let package = script
             .directory
@@ -44,20 +47,14 @@ impl Configuration {
     }
 
     fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.name.trim().is_empty() && !self.name.contains(['\0', '\n', '\r']),
-            "У конфигурации должно быть имя"
-        );
+        validate_name(&self.name)?;
         ensure!(
             !self.script.is_empty() && !self.script.contains('\0'),
             "Недопустимое имя npm-скрипта"
         );
         // Store portable paths relative to the project, even when saved from Windows.
         ensure!(
-            self.package == "."
-                || self.package.split('/').all(|part| {
-                    !matches!(part, "" | "." | "..") && !part.contains(['\\', ':', '\0'])
-                }),
+            portable_path(&self.package),
             "Укажите относительный путь к пакету через /"
         );
         ensure!(
@@ -85,6 +82,102 @@ impl Configuration {
     }
 }
 
+fn validate_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.trim().is_empty() && !name.contains(['\0', '\n', '\r']),
+        "У конфигурации должно быть имя"
+    );
+    Ok(())
+}
+
+fn portable_path(path: &str) -> bool {
+    path == "."
+        || path.split('/').all(|part| {
+            !matches!(part, "" | "." | "..") && !part.contains(['\\', ':', '\0', '\n', '\r'])
+        })
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NodeConfiguration {
+    pub name: String,
+    pub entry: String,
+    #[serde(default = "project_root")]
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+fn project_root() -> String {
+    ".".into()
+}
+
+impl NodeConfiguration {
+    fn validate(&self) -> Result<()> {
+        validate_name(&self.name)?;
+        ensure!(
+            portable_path(&self.entry) && crate::debugger::supported(Path::new(&self.entry)),
+            "Укажите путь к файлу JavaScript или TypeScript от корня проекта через /"
+        );
+        ensure!(
+            portable_path(&self.cwd),
+            "Укажите рабочую папку от корня проекта через / или точку"
+        );
+        ensure!(
+            self.args.iter().all(|arg| !arg.contains('\0')),
+            "Аргумент содержит нулевой байт"
+        );
+        for (key, value) in &self.env {
+            ensure!(
+                !key.trim().is_empty() && !key.contains(['=', '\0']) && !value.contains('\0'),
+                "Проверьте имена и значения переменных окружения"
+            );
+            ensure!(
+                !key.to_ascii_uppercase().starts_with("ARTSTORM_DEBUG_"),
+                "Префикс ARTSTORM_DEBUG_ зарезервирован для отладчика"
+            );
+        }
+        Ok(())
+    }
+}
+
+// Existing npm entries have no type tag. The two strict shapes are disjoint.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+pub(crate) enum Configuration {
+    Npm(NpmConfiguration),
+    Node(NodeConfiguration),
+}
+
+impl Configuration {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Npm(config) => &config.name,
+            Self::Node(config) => &config.name,
+        }
+    }
+
+    pub fn detail(&self) -> String {
+        match self {
+            Self::Npm(config) => config.detail(),
+            Self::Node(config) => format!("Node.js · {} · {}", config.entry, config.cwd),
+        }
+    }
+
+    pub fn directory(&self, root: &Path) -> PathBuf {
+        match self {
+            Self::Npm(config) => root.join(&config.package),
+            Self::Node(config) => root.join(&config.cwd),
+        }
+    }
+
+    fn same_script(&self, other: &NpmConfiguration) -> bool {
+        matches!(self, Self::Npm(saved) if saved.same_script(other))
+    }
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RunConfigurations {
@@ -109,11 +202,15 @@ impl RunConfigurations {
     fn validate(&self) -> Result<()> {
         let mut names = HashSet::new();
         for config in &self.entries {
-            config.validate().with_context(|| config.name.clone())?;
+            match config {
+                Configuration::Npm(c) => c.validate(),
+                Configuration::Node(c) => c.validate(),
+            }
+            .with_context(|| config.name().to_owned())?;
             ensure!(
-                names.insert(&config.name),
+                names.insert(config.name()),
                 "Повторяется имя «{}»",
-                config.name
+                config.name()
             );
         }
         Ok(())
@@ -140,7 +237,7 @@ impl RunConfigurations {
     pub fn current(&self) -> Option<&Configuration> {
         self.entries
             .iter()
-            .find(|config| Some(&config.name) == self.selected.as_ref())
+            .find(|config| Some(config.name()) == self.selected.as_deref())
             .or_else(|| self.entries.first())
     }
 
@@ -148,24 +245,49 @@ impl RunConfigurations {
         let name = match choice {
             Choice::Saved(name) => {
                 ensure!(
-                    self.entries.iter().any(|config| config.name == name),
+                    self.entries.iter().any(|config| config.name() == name),
                     "Конфигурация «{name}» больше не существует"
                 );
                 name
             }
+            Choice::Node { original, config } => {
+                config.validate()?;
+                let name = config.name.clone();
+                let index = original
+                    .map(|original| {
+                        self.entries
+                            .iter()
+                            .position(|saved| *saved == original)
+                            .context("Конфигурация изменилась на диске. Откройте её заново")
+                    })
+                    .transpose()?;
+                ensure!(
+                    self.entries
+                        .iter()
+                        .enumerate()
+                        .all(|(i, saved)| Some(i) == index || saved.name() != name),
+                    "Имя «{name}» уже занято"
+                );
+                if let Some(index) = index {
+                    self.entries[index] = Configuration::Node(config);
+                } else {
+                    self.entries.push(Configuration::Node(config));
+                }
+                name
+            }
             Choice::Discovered(mut config) => {
                 if let Some(saved) = self.entries.iter().find(|saved| saved.same_script(&config)) {
-                    saved.name.clone()
+                    saved.name().to_owned()
                 } else {
                     let base = config.name.clone();
                     for suffix in 2.. {
-                        if self.entries.iter().all(|saved| saved.name != config.name) {
+                        if self.entries.iter().all(|saved| saved.name() != config.name) {
                             break;
                         }
                         config.name = format!("{base} ({suffix})");
                     }
                     let name = config.name.clone();
-                    self.entries.push(config);
+                    self.entries.push(Configuration::Npm(config));
                     name
                 }
             }
@@ -177,7 +299,11 @@ impl RunConfigurations {
 
 pub(crate) enum Choice {
     Saved(String),
-    Discovered(Configuration),
+    Discovered(NpmConfiguration),
+    Node {
+        original: Option<Configuration>,
+        config: NodeConfiguration,
+    },
 }
 
 impl ArtStorm {
@@ -208,6 +334,10 @@ impl ArtStorm {
             );
             return;
         }
+        let editing = matches!(choice, Some(Choice::Node { .. }));
+        if editing && let Some(form) = self.picker.as_mut().and_then(|p| p.node_form.as_mut()) {
+            form.saving = true;
+        }
         let directory = root.clone();
         let work = cx.background_executor().spawn(async move {
             let mut configs = RunConfigurations::load(&directory)?;
@@ -226,6 +356,22 @@ impl ArtStorm {
                     return;
                 }
                 view.run_config_task = None;
+                let form = view
+                    .picker
+                    .as_mut()
+                    .and_then(|p| p.node_form.as_mut())
+                    .filter(|f| f.saving && editing);
+                if let Some(form) = form {
+                    match &result {
+                        Ok(_) => {
+                            view.close_picker(window, cx);
+                        }
+                        Err(error) => {
+                            form.saving = false;
+                            form.error = Some(format!("{error:#}"));
+                        }
+                    }
+                }
                 match result {
                     Ok((configs, created)) => {
                         view.run_configurations = configs;
@@ -239,7 +385,9 @@ impl ArtStorm {
                     }
                     Err(error) => {
                         let error = format!("Конфигурации запуска: {error:#}");
-                        view.run_config_error = Some(error.clone());
+                        if !editing {
+                            view.run_config_error = Some(error.clone());
+                        }
                         view.report(error, cx);
                     }
                 }
@@ -269,22 +417,24 @@ impl ArtStorm {
         let current = self.run_configurations.current();
         let saved = configs
             .iter()
-            .filter(|config| matches(&config.name, &config.detail()))
+            .filter(|config| matches(config.name(), &config.detail()))
             .map(|config| PickerResult::RunConfiguration(config.clone()));
         let discovered = picker
             .npm_scripts
             .entries
             .iter()
             .filter(|script| matches(&script.name, &script.package))
-            .filter_map(|script| Configuration::from_script(root, script.clone()).ok())
+            .filter_map(|script| NpmConfiguration::from_script(root, script.clone()).ok())
             .filter(|config| !configs.iter().any(|saved| saved.same_script(config)))
             .map(PickerResult::NewRunConfiguration);
         let previous = picker
             .results
             .get(picker.selected)
             .and_then(|result| match result {
-                PickerResult::RunConfiguration(config)
-                | PickerResult::NewRunConfiguration(config) => Some(config.clone()),
+                PickerResult::RunConfiguration(config) => Some(config.clone()),
+                PickerResult::NewRunConfiguration(config) => {
+                    Some(Configuration::Npm(config.clone()))
+                }
                 _ => None,
             });
         picker.results = saved.chain(discovered).collect();
@@ -295,7 +445,9 @@ impl ArtStorm {
                 PickerResult::RunConfiguration(config) => {
                     previous.as_ref().or(current) == Some(config)
                 }
-                PickerResult::NewRunConfiguration(config) => previous.as_ref() == Some(config),
+                PickerResult::NewRunConfiguration(config) => previous
+                    .as_ref()
+                    .is_some_and(|prev| prev.same_script(config)),
                 _ => false,
             })
             .unwrap_or(0);
@@ -308,7 +460,12 @@ impl ArtStorm {
         if let (Some(root), Some(config)) =
             (self.root.as_deref(), self.run_configurations.current())
         {
-            self.run_npm_script(config.to_script(root), window, cx);
+            match config {
+                Configuration::Npm(config) => {
+                    self.run_npm_script(config.to_script(root), window, cx)
+                }
+                Configuration::Node(config) => self.debug_configuration(config.clone(), window, cx),
+            }
         } else {
             self.open_picker(PickerMode::RunConfigurations, window, cx);
         }
@@ -330,8 +487,8 @@ mod tests {
             package: "fixture".into(),
             args: vec!["--mode".into(), "с пробелом".into()],
         };
-        let root_config = Configuration::from_script(root, script(root.to_owned())).unwrap();
-        let web_config = Configuration::from_script(root, script(package.clone())).unwrap();
+        let root_config = NpmConfiguration::from_script(root, script(root.to_owned())).unwrap();
+        let web_config = NpmConfiguration::from_script(root, script(package.clone())).unwrap();
 
         let mut configs = RunConfigurations::load(root).unwrap();
         configs
@@ -346,9 +503,21 @@ mod tests {
         configs.save(root).unwrap();
 
         let mut reopened = RunConfigurations::load(root).unwrap();
-        assert_eq!(reopened.entries, [root_config.clone(), web_config.clone()]);
-        assert_eq!(reopened.current(), Some(&web_config));
-        let launch = reopened.current().unwrap().to_script(root);
+        assert_eq!(
+            reopened.entries,
+            [
+                Configuration::Npm(root_config.clone()),
+                Configuration::Npm(web_config.clone())
+            ]
+        );
+        assert_eq!(
+            reopened.current(),
+            Some(&Configuration::Npm(web_config.clone()))
+        );
+        let Configuration::Npm(saved) = reopened.current().unwrap() else {
+            panic!()
+        };
+        let launch = saved.to_script(root);
         assert_eq!(launch.directory, package);
         assert_eq!(
             launch.npm_args().collect::<Vec<_>>(),
@@ -361,13 +530,111 @@ mod tests {
         reopened.save(root).unwrap();
         assert_eq!(
             RunConfigurations::load(root).unwrap().current(),
-            Some(&root_config)
+            Some(&Configuration::Npm(root_config))
+        );
+    }
+
+    #[test]
+    fn node_and_legacy_npm_can_be_selected_edited_and_reopened_together() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let mut configs: RunConfigurations =
+            serde_json::from_str(r#"{"entries":[{"name":"dev","package":".","script":"start"}]}"#)
+                .unwrap();
+        let mut node: NodeConfiguration = serde_json::from_str(
+            r#"{"name":"API","entry":"src/api.ts","cwd":"web app","args":["--test","с пробелом",""],"env":{"MODE":"dev=1","EMPTY":""}}"#
+        ).unwrap();
+        configs
+            .choose(Choice::Node {
+                original: None,
+                config: node.clone(),
+            })
+            .unwrap();
+        configs.save(root).unwrap();
+        let mut reopened = RunConfigurations::load(root).unwrap();
+        let original = reopened.current().cloned();
+        assert_eq!(original, Some(Configuration::Node(node.clone())));
+        assert!(
+            reopened
+                .choose(Choice::Node {
+                    original: None,
+                    config: node.clone()
+                })
+                .is_err()
+        );
+        node.name = "dev".into();
+        assert!(
+            reopened
+                .choose(Choice::Node {
+                    original: original.clone(),
+                    config: node.clone()
+                })
+                .is_err()
+        );
+        node.name = "Server".into();
+        reopened
+            .choose(Choice::Node {
+                original: original.clone(),
+                config: node.clone(),
+            })
+            .unwrap();
+        assert!(
+            reopened
+                .choose(Choice::Node {
+                    original,
+                    config: node.clone()
+                })
+                .is_err()
+        );
+        assert_eq!(reopened.current(), Some(&Configuration::Node(node)));
+        reopened.choose(Choice::Saved("dev".into())).unwrap();
+        reopened.save(root).unwrap();
+        let again = RunConfigurations::load(root).unwrap();
+        assert_eq!(again.entries, reopened.entries);
+        assert!(matches!(again.current(), Some(Configuration::Npm(_))));
+    }
+
+    #[test]
+    fn rejects_invalid_node_paths_environment_and_ambiguous_entries() {
+        let minimal: NodeConfiguration =
+            serde_json::from_str(r#"{"name":"A","entry":"app.mjs"}"#).unwrap();
+        assert_eq!(minimal.cwd, ".");
+        minimal.validate().unwrap();
+        for entry in ["", "file.json", "../app.js", "/app.js", "C:/app.ts"] {
+            let config = NodeConfiguration {
+                entry: entry.into(),
+                ..minimal.clone()
+            };
+            assert!(config.validate().is_err());
+        }
+        for (key, value) in [
+            ("", "v"),
+            ("A=B", "v"),
+            ("A", "\0"),
+            ("artstorm_debug_gate", "file"),
+        ] {
+            let config = NodeConfiguration {
+                env: BTreeMap::from([(key.into(), value.into())]),
+                ..minimal.clone()
+            };
+            assert!(config.validate().is_err());
+        }
+        let config = NodeConfiguration {
+            cwd: "src/..".into(),
+            ..minimal
+        };
+        assert!(config.validate().is_err());
+        assert!(
+            serde_json::from_str::<Configuration>(
+                r#"{"name":"A","entry":"app.mjs","package":".","script":"dev"}"#
+            )
+            .is_err()
         );
     }
 
     #[test]
     fn rejects_nonportable_package_paths_and_duplicate_names() {
-        let mut config = Configuration {
+        let mut config = NpmConfiguration {
             name: "dev".into(),
             package: ".".into(),
             script: "dev".into(),
@@ -387,7 +654,10 @@ mod tests {
         assert!(config.validate().is_ok());
         let configs = RunConfigurations {
             selected: None,
-            entries: vec![config.clone(), config],
+            entries: vec![
+                Configuration::Npm(config.clone()),
+                Configuration::Npm(config),
+            ],
         };
         assert!(configs.validate().is_err());
     }

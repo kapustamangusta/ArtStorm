@@ -774,6 +774,7 @@ impl ArtStorm {
             symbols: Vec::new(),
             references: Vec::new(),
             npm_scripts: Default::default(),
+            node_form: None,
             rename: None,
             rename_error: None,
             selected: 0,
@@ -849,6 +850,12 @@ impl ArtStorm {
             PickerMode::Symbols => return picker.filter_symbols(),
             PickerMode::NpmScripts => return picker.filter_npm_scripts(),
             PickerMode::RunConfigurations => return self.filter_run_configurations(),
+            PickerMode::NodeConfiguration => {
+                if let Some(form) = &mut picker.node_form {
+                    form.error = None;
+                }
+                return;
+            }
             PickerMode::Rename => {
                 picker.rename_error = None;
                 return;
@@ -954,6 +961,10 @@ impl ArtStorm {
         let Some(picker) = &mut self.picker else {
             return;
         };
+        if picker.mode == PickerMode::NodeConfiguration {
+            self.save_node_configuration(window, cx);
+            return;
+        }
         if picker.mode == PickerMode::Rename {
             self.submit_rename(window, cx);
             return;
@@ -978,7 +989,7 @@ impl ArtStorm {
             PickerResult::RunConfiguration(config) => {
                 self.close_picker(window, cx);
                 self.update_run_configurations(
-                    Some(crate::run_config::Choice::Saved(config.name)),
+                    Some(crate::run_config::Choice::Saved(config.name().to_owned())),
                     window,
                     cx,
                 );

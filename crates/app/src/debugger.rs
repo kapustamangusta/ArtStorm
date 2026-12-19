@@ -1,7 +1,7 @@
 mod runner;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
 };
@@ -13,6 +13,7 @@ use crate::{
     ArtStorm,
     editor::Command,
     project::FileTarget,
+    run_config::NodeConfiguration,
     ui::{BottomTool, Palette, button},
 };
 use runner::{Action, Event, Frame, Variable};
@@ -38,6 +39,26 @@ pub(super) struct Breakpoint {
     line: usize,
 }
 
+struct Launch {
+    entry: PathBuf,
+    root: PathBuf,
+    cwd: Option<PathBuf>,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+}
+
+impl Launch {
+    fn configured(root: &Path, config: NodeConfiguration) -> Self {
+        Self {
+            entry: root.join(config.entry),
+            root: root.to_owned(),
+            cwd: Some(root.join(config.cwd)),
+            args: config.args,
+            env: config.env,
+        }
+    }
+}
+
 struct Session {
     token: Arc<()>,
     commands: mpsc::Sender<Action>,
@@ -55,12 +76,17 @@ pub(crate) struct Debugger {
     frame: usize,
     busy: bool,
     stopping: bool,
+    label: Option<String>,
     status: String,
     output: String,
     show_output: bool,
 }
 
 impl Debugger {
+    pub fn running(&self) -> bool {
+        self.session.is_some() && !self.stopping
+    }
+
     pub fn marker(&self, path: &Path, line: usize) -> Option<bool> {
         let point = Breakpoint {
             path: path.into(),
@@ -119,15 +145,11 @@ impl ArtStorm {
             return;
         }
         let Some(tab) = self.tab().filter(|tab| supported(&tab.file.path)) else {
+            self.debugger.label = None;
             self.debugger.status = "Откройте файл TypeScript или JavaScript для отладки".into();
             cx.notify();
             return;
         };
-        if tab.file.dirty() {
-            self.debugger.status = "Сохраните файл перед запуском отладки".into();
-            cx.notify();
-            return;
-        }
         let entry = tab.file.path.clone();
         let root = self
             .root
@@ -136,6 +158,68 @@ impl ArtStorm {
             .cloned()
             .or_else(|| entry.parent().map(Path::to_owned))
             .unwrap();
+        self.launch_debugger(
+            Launch {
+                entry,
+                root,
+                cwd: None,
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+            None,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn debug_configuration(
+        &mut self,
+        config: NodeConfiguration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.bottom_tool != Some(BottomTool::Debugger) {
+            self.toggle_bottom_tool(BottomTool::Debugger, window, cx);
+        }
+        if self.debugger.session.is_some() {
+            self.report(
+                "Остановите текущую отладку перед запуском другой конфигурации",
+                cx,
+            );
+            return;
+        }
+        let Some(root) = &self.root else { return };
+        let name = config.name.clone();
+        self.launch_debugger(Launch::configured(root, config), Some(name), window, cx);
+    }
+
+    fn launch_debugger(
+        &mut self,
+        launch: Launch,
+        label: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.debugger.label = label;
+        self.debugger.output.clear();
+        self.debugger.show_output = false;
+        if self.buffers.iter().any(|tab| {
+            (tab.file.path == launch.entry
+                || cfg!(windows)
+                    && tab
+                        .file
+                        .path
+                        .as_os_str()
+                        .eq_ignore_ascii_case(launch.entry.as_os_str()))
+                && (tab.file.dirty() || tab.saving)
+        }) {
+            self.debugger.status = format!(
+                "Сохраните {} перед запуском отладки",
+                crate::project::basename(&launch.entry)
+            );
+            cx.notify();
+            return;
+        }
         let points = self.debugger.breakpoints.iter().cloned().collect();
         let (send, commands) = mpsc::channel();
         let (events, receive) = async_channel::bounded(256);
@@ -143,20 +227,16 @@ impl ArtStorm {
         self.debugger.session = Some(Session {
             token: token.clone(),
             commands: send,
-            root: root.clone(),
+            root: launch.root.clone(),
         });
         self.debugger.verified.clear();
         self.debugger.clear_pause();
         self.debugger.status = "Запуск Node.js…".into();
-        self.debugger.output.clear();
-        self.debugger.show_output = false;
         self.debugger.stopping = false;
         let executor = cx.background_executor().clone();
         executor
             .clone()
-            .spawn(runner::execute(
-                entry, root, points, commands, events, executor,
-            ))
+            .spawn(runner::execute(launch, points, commands, events, executor))
             .detach();
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(event) = receive.recv().await {
@@ -286,7 +366,10 @@ impl ArtStorm {
         }
     }
 
-    fn stop_debugger(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn stop_debugger(&mut self, cx: &mut Context<Self>) {
+        if !self.debugger.running() {
+            return;
+        }
         self.debugger.stopping = true;
         self.debugger.send(Action::Stop);
         self.debugger.status = "Остановка…".into();
@@ -350,7 +433,12 @@ impl ArtStorm {
                         div()
                             .px_1()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Node.js"),
+                            .max_w(px(210.))
+                            .truncate()
+                            .child(debug.label.as_ref().map_or_else(
+                                || "Node.js".to_owned(),
+                                |name| format!("Node.js · {name}"),
+                            )),
                     )
                     .when(debug.session.is_none(), |bar| {
                         bar.child(

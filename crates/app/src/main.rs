@@ -84,6 +84,7 @@ struct Picker {
     symbols: Vec<Symbol>,
     references: Vec<lsp::Reference>,
     npm_scripts: npm::Scripts,
+    node_form: Option<Box<run_config::NodeForm>>,
     rename: Option<refactor::RenameRequest>,
     rename_error: Option<String>,
     selected: usize,
@@ -102,6 +103,7 @@ enum PickerMode {
     References(lsp::Encoding),
     NpmScripts,
     RunConfigurations,
+    NodeConfiguration,
     Rename,
 }
 
@@ -113,7 +115,7 @@ enum PickerResult {
     Reference(lsp::Reference, lsp::Encoding),
     NpmScript(npm::Script),
     RunConfiguration(run_config::Configuration),
-    NewRunConfiguration(run_config::Configuration),
+    NewRunConfiguration(run_config::NpmConfiguration),
 }
 
 struct Suggestions {
@@ -245,8 +247,8 @@ impl ArtStorm {
             InputSurface::Picker => self
                 .picker
                 .as_ref()
-                .filter(|picker| picker.rename.is_none())
-                .map(|picker| &picker.query),
+                .filter(|picker| picker.accepts_input())
+                .map(Picker::input),
             InputSurface::Find(field) => self.find.as_ref().map(|find| &find.field(field).document),
         }
     }
@@ -257,8 +259,8 @@ impl ArtStorm {
             InputSurface::Picker => self
                 .picker
                 .as_mut()
-                .filter(|picker| picker.rename.is_none())
-                .map(|picker| &mut picker.query),
+                .filter(|picker| picker.accepts_input())
+                .map(Picker::input_mut),
             InputSurface::Find(field) => self
                 .find
                 .as_mut()

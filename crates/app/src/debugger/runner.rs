@@ -13,7 +13,7 @@ use editor_language::lsp;
 use gpui::BackgroundExecutor;
 use serde::{Deserialize, Serialize};
 
-use super::Breakpoint;
+use super::{Breakpoint, Launch};
 
 const BOOTSTRAP: &str = include_str!("../../../../assets/node-debug.mjs");
 
@@ -71,28 +71,35 @@ pub(super) enum Event {
 }
 
 pub(super) async fn execute(
-    entry: PathBuf,
-    root: PathBuf,
+    launch: Launch,
     initial: Vec<Breakpoint>,
     commands: Receiver<Action>,
     events: async_channel::Sender<Event>,
     executor: BackgroundExecutor,
 ) {
-    let result = run(&entry, &root, initial, commands, &events, executor).await;
+    let result = run(&launch, initial, commands, &events, executor).await;
     let message = result.unwrap_or_else(|error| format!("{error:#}"));
     let _ = events.send(Event::Finished(message)).await;
 }
 
 async fn run(
-    entry: &Path,
-    root: &Path,
+    launch: &Launch,
     initial: Vec<Breakpoint>,
     commands: Receiver<Action>,
     events: &async_channel::Sender<Event>,
     executor: BackgroundExecutor,
 ) -> Result<String> {
+    let entry = &launch.entry;
+    let root = &launch.root;
+    ensure!(
+        entry.is_file(),
+        "Не найден входной файл {}",
+        entry.display()
+    );
     let parent = entry.parent().context("У файла нет рабочей папки")?;
     let package = crate::project::node_package(root, parent);
+    let cwd = launch.cwd.as_deref().unwrap_or(&package);
+    ensure!(cwd.is_dir(), "Не найдена рабочая папка {}", cwd.display());
     let is_typescript = super::typescript(entry);
     let mapped = is_typescript
         && package
@@ -140,19 +147,41 @@ async fn run(
     child
         .arg("--import")
         .arg(lsp::file_uri(&preload).context("Неверный путь к модулю отладки")?)
+        .envs(&launch.env)
         .env("ARTSTORM_DEBUG_DIRECTORY", directory.path())
         .env("ARTSTORM_DEBUG_MAPPED", if mapped { "1" } else { "0" })
         .env_remove("ARTSTORM_DEBUG_GATE")
-        .current_dir(&package)
+        .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(out.try_clone()?)
         .stderr(out);
     if mapped {
-        child.args(["--import", "tsx"]);
+        child.arg("--import");
+        if cwd == package {
+            child.arg("tsx");
+        } else {
+            // --import resolves bare modules from cwd. Resolve the loader in the
+            // entry package even when the application runs in another directory.
+            let loader = command(&node)
+                .current_dir(&package)
+                .args([
+                    "--input-type=module",
+                    "--eval",
+                    "console.log(import.meta.resolve('tsx'))",
+                ])
+                .output()
+                .context("Не удалось найти загрузчик tsx")?;
+            ensure!(
+                loader.status.success(),
+                "Не удалось найти tsx в {}",
+                package.display()
+            );
+            child.arg(std::str::from_utf8(&loader.stdout)?.trim());
+        }
     } else if strip_types {
         child.arg("--experimental-strip-types");
     }
-    child.arg("--").arg(entry);
+    child.arg("--").arg(entry).args(&launch.args);
     #[cfg(windows)]
     let job = {
         let job = crate::process_job::ProcessJob::new()?;

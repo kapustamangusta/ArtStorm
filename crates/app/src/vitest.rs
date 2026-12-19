@@ -119,7 +119,7 @@ impl ArtStorm {
                 || {
                     self.run_configurations
                         .current()
-                        .map_or_else(|| root.clone(), |config| root.join(&config.package))
+                        .map_or_else(|| root.clone(), |config| config.directory(&root))
                 },
                 |path| path.to_owned(),
             );
