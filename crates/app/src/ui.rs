@@ -997,6 +997,22 @@ impl ArtStorm {
                             }),
                         ))
                     })
+                    .when(self.breakpoints.error.is_some(), |bar| {
+                        bar.child(
+                            button("breakpoint-error", "Ошибка точек останова", "", theme)
+                                .text_color(theme.error)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    let _ = window.prompt(
+                                        PromptLevel::Warning,
+                                        "Точки останова",
+                                        view.breakpoints.error.take().as_deref(),
+                                        &["Закрыть"],
+                                        cx,
+                                    );
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .when(self.recovery.error.is_some(), |bar| {
                         bar.child(
                             button("recovery-error", "Журнал правок", "", theme)

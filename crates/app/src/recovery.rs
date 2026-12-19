@@ -1,7 +1,6 @@
 use std::{
     borrow::Cow,
     collections::HashSet,
-    env,
     fs::{self, File, TryLockError},
     io::{self, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
@@ -180,24 +179,6 @@ struct Draft<'a> {
     text: Cow<'a, str>,
 }
 
-fn state_dir() -> Result<PathBuf> {
-    let absolute = |name| {
-        env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    };
-    let dir = if cfg!(windows) {
-        absolute("LOCALAPPDATA").map(|dir| dir.join("ArtStorm"))
-    } else {
-        absolute("XDG_STATE_HOME")
-            .or_else(|| absolute("HOME").map(|home| home.join(".local/state")))
-            .map(|dir| dir.join("artstorm"))
-    };
-    Ok(dir
-        .context("Не удалось определить папку состояния ArtStorm")?
-        .join("recovery"))
-}
-
 struct Startup {
     session: Arc<Session>,
     drafts: Vec<Recovered>,
@@ -326,7 +307,7 @@ impl ArtStorm {
     ) {
         let task = cx
             .background_executor()
-            .spawn(async { Startup::load(&state_dir()?) });
+            .spawn(async { Startup::load(&crate::settings::state_dir()?.join("recovery")) });
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
             let _ = view.update_in(cx, |view, window, cx| {

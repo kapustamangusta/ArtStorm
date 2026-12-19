@@ -1,4 +1,7 @@
+mod breakpoints;
 mod runner;
+
+pub(crate) use breakpoints::Breakpoints;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -67,7 +70,6 @@ struct Session {
 
 #[derive(Default)]
 pub(crate) struct Debugger {
-    breakpoints: BTreeSet<Breakpoint>,
     verified: BTreeSet<Breakpoint>,
     session: Option<Session>,
     frames: Vec<Frame>,
@@ -85,16 +87,6 @@ pub(crate) struct Debugger {
 impl Debugger {
     pub fn running(&self) -> bool {
         self.session.is_some() && !self.stopping
-    }
-
-    pub fn marker(&self, path: &Path, line: usize) -> Option<bool> {
-        let point = Breakpoint {
-            path: path.into(),
-            line,
-        };
-        self.breakpoints
-            .contains(&point)
-            .then(|| self.session.is_none() || self.verified.contains(&point))
     }
 
     pub fn paused_line(&self, path: &Path) -> Option<usize> {
@@ -128,12 +120,12 @@ impl ArtStorm {
             path: tab.file.path.clone(),
             line,
         };
-        if !self.debugger.breakpoints.remove(&point) {
-            self.debugger.breakpoints.insert(point);
+        self.breakpoints.toggle(point, cx);
+        if let Some(session) = &self.debugger.session {
+            self.debugger.send(Action::Breakpoints {
+                points: self.breakpoints.for_root(&session.root),
+            });
         }
-        self.debugger.send(Action::Breakpoints {
-            points: self.debugger.breakpoints.iter().cloned().collect(),
-        });
         cx.notify();
     }
 
@@ -220,7 +212,7 @@ impl ArtStorm {
             cx.notify();
             return;
         }
-        let points = self.debugger.breakpoints.iter().cloned().collect();
+        let points = self.breakpoints.for_root(&launch.root);
         let (send, commands) = mpsc::channel();
         let (events, receive) = async_channel::bounded(256);
         let token = Arc::new(());

@@ -159,6 +159,7 @@ struct ArtStorm {
     bottom_tool: Option<ui::BottomTool>,
     tests: vitest::TestPanel,
     debugger: debugger::Debugger,
+    breakpoints: debugger::Breakpoints,
     suggestions: Option<Suggestions>,
     languages: HashMap<ServerKey, LanguageSession>,
     lsp_generation: u64,
@@ -177,7 +178,12 @@ struct ArtStorm {
 }
 
 impl ArtStorm {
-    fn new(keymap: Keymap, keymap_error: Option<String>, cx: &mut Context<Self>) -> Self {
+    fn new(
+        keymap: Keymap,
+        keymap_error: Option<String>,
+        breakpoints: debugger::Breakpoints,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             focus: cx.focus_handle(),
             icon: Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON.to_vec())),
@@ -214,6 +220,7 @@ impl ArtStorm {
             bottom_tool: None,
             tests: vitest::TestPanel::default(),
             debugger: debugger::Debugger::default(),
+            breakpoints,
             suggestions: None,
             languages: HashMap::new(),
             lsp_generation: 0,
@@ -312,6 +319,7 @@ fn main() {
         Ok(keymap) => (keymap, None),
         Err(error) => (Keymap::default(), Some(format!("{error:#}"))),
     };
+    let breakpoints = debugger::Breakpoints::load();
     gpui_platform::application().run(move |cx: &mut App| {
         editor::bind_keys(&keymap, cx);
         let bounds = Bounds::centered(None, size(px(1200.), px(790.)), cx);
@@ -329,7 +337,7 @@ fn main() {
             },
             move |window, cx| {
                 window.set_window_title("ArtStorm");
-                let view = cx.new(|cx| ArtStorm::new(keymap, keymap_error, cx));
+                let view = cx.new(|cx| ArtStorm::new(keymap, keymap_error, breakpoints, cx));
                 let weak = view.downgrade();
                 window.on_window_should_close(cx, move |window, cx| {
                     weak.update(cx, |view, cx| view.can_close_window(window, cx))

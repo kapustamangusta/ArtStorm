@@ -604,7 +604,9 @@ impl ArtStorm {
         for &id in &ids {
             removed &= self.remove_checkpoint(id, cx);
         }
-        if !removed {
+        if removed {
+            self.breakpoints.flush(cx);
+        } else {
             for id in ids {
                 self.checkpoint(id, window, cx);
             }

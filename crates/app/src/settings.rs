@@ -14,6 +14,22 @@ use crate::{ArtStorm, editor::DEFAULT_BINDINGS};
 pub(crate) const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const DEFAULT_TAB_WIDTH: usize = 4;
 
+pub(crate) fn state_dir() -> Result<PathBuf> {
+    let absolute = |name| {
+        env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let dir = if cfg!(windows) {
+        absolute("LOCALAPPDATA").map(|dir| dir.join("ArtStorm"))
+    } else {
+        absolute("XDG_STATE_HOME")
+            .or_else(|| absolute("HOME").map(|home| home.join(".local/state")))
+            .map(|dir| dir.join("artstorm"))
+    };
+    dir.context("Не удалось определить папку состояния ArtStorm")
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum IndentStyle {

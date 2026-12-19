@@ -1710,7 +1710,8 @@ impl ArtStorm {
                 number,
                 fold,
                 npm,
-                breakpoint: debug_path.and_then(|path| self.debugger.marker(path, line + 1)),
+                breakpoint: debug_path
+                    .and_then(|path| self.breakpoints.marker(path, line + 1, &self.debugger)),
                 selections: Vec::new(),
                 carets: Vec::new(),
                 matches: Vec::new(),
