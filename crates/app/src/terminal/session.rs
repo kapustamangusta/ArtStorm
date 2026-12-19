@@ -272,6 +272,9 @@ fn run(
             };
             command.cwd(&script.directory);
             command.env("TERM", "xterm");
+            for (name, value) in script.environment.resolve()? {
+                command.env(name, value);
+            }
             command
         }
     };
@@ -528,6 +531,7 @@ server.listen(0, '127.0.0.1', () => {
         let (sender, _updates) = async_channel::bounded(1);
         let session = Session::spawn(
             Launch::Npm(Script {
+                environment: Default::default(),
                 name: "build & check %done%".into(),
                 directory: package.clone(),
                 package: "nested app".into(),
@@ -581,6 +585,7 @@ server.listen(last.port, '127.0.0.1', () => {
         let (sender, _updates) = async_channel::bounded(1);
         let session = Session::spawn(
             Launch::Npm(Script {
+                environment: Default::default(),
                 name: "dev".into(),
                 directory: project.path().to_owned(),
                 package: ".".into(),

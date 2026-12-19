@@ -128,7 +128,7 @@ fn launch_command(launch: &Launch, node: &std::ffi::OsStr, preload: &Path) -> Re
     child
         .arg("--import")
         .arg(lsp::file_uri(preload).context("Неверный путь к модулю отладки")?)
-        .envs(&launch.env)
+        .envs(launch.env.resolve()?)
         .env_remove("ARTSTORM_DEBUG_ATTACH")
         .env("ARTSTORM_DEBUG_MAPPED", if mapped { "1" } else { "0" })
         .env_remove("ARTSTORM_DEBUG_GATE")

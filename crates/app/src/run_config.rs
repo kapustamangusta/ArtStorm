@@ -1,5 +1,9 @@
+mod environment;
 mod form;
+mod local_form;
+pub(crate) use environment::RunEnvironment;
 pub(crate) use form::NodeForm;
+pub(crate) use local_form::LocalForm;
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -20,6 +24,8 @@ pub(crate) struct NpmConfiguration {
     pub name: String,
     pub package: String,
     pub script: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
 }
@@ -42,6 +48,7 @@ impl NpmConfiguration {
             name,
             package,
             script: script.name,
+            env: BTreeMap::new(),
             args: script.args,
         })
     }
@@ -61,7 +68,7 @@ impl NpmConfiguration {
             self.args.iter().all(|arg| !arg.contains('\0')),
             "Недопустимый аргумент npm-скрипта"
         );
-        Ok(())
+        environment::validate(&self.env)
     }
 
     pub fn detail(&self) -> String {
@@ -71,6 +78,7 @@ impl NpmConfiguration {
     fn to_script(&self, root: &Path) -> Script {
         Script {
             directory: root.join(&self.package),
+            environment: self.environment(root),
             name: self.script.clone(),
             package: self.package.clone(),
             args: self.args.clone(),
@@ -78,7 +86,10 @@ impl NpmConfiguration {
     }
 
     fn same_script(&self, other: &Self) -> bool {
-        self.package == other.package && self.script == other.script && self.args == other.args
+        self.package == other.package
+            && self.script == other.script
+            && self.args == other.args
+            && self.env == other.env
     }
 }
 
@@ -129,17 +140,7 @@ impl NodeConfiguration {
             self.args.iter().all(|arg| !arg.contains('\0')),
             "Аргумент содержит нулевой байт"
         );
-        for (key, value) in &self.env {
-            ensure!(
-                !key.trim().is_empty() && !key.contains(['=', '\0']) && !value.contains('\0'),
-                "Проверьте имена и значения переменных окружения"
-            );
-            ensure!(
-                !key.to_ascii_uppercase().starts_with("ARTSTORM_DEBUG_"),
-                "Префикс ARTSTORM_DEBUG_ зарезервирован для отладчика"
-            );
-        }
-        Ok(())
+        environment::validate(&self.env)
     }
 }
 
@@ -482,6 +483,7 @@ mod tests {
         let root = project.path();
         let package = root.join("packages/web app");
         let script = |directory| Script {
+            environment: Default::default(),
             directory,
             name: "dev".into(),
             package: "fixture".into(),
@@ -635,6 +637,7 @@ mod tests {
     #[test]
     fn rejects_nonportable_package_paths_and_duplicate_names() {
         let mut config = NpmConfiguration {
+            env: Default::default(),
             name: "dev".into(),
             package: ".".into(),
             script: "dev".into(),

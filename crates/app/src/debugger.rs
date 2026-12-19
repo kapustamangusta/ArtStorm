@@ -4,7 +4,7 @@ mod runner;
 pub(crate) use breakpoints::Breakpoints;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
 };
@@ -16,7 +16,7 @@ use crate::{
     ArtStorm, PickerMode,
     editor::Command,
     project::FileTarget,
-    run_config::NodeConfiguration,
+    run_config::{NodeConfiguration, RunEnvironment},
     ui::{BottomTool, Palette, button},
 };
 use runner::{Action, Event, Frame, Variable};
@@ -47,17 +47,17 @@ struct Launch {
     root: PathBuf,
     cwd: Option<PathBuf>,
     args: Vec<String>,
-    env: BTreeMap<String, String>,
+    env: RunEnvironment,
 }
 
 impl Launch {
     fn configured(root: &Path, config: NodeConfiguration) -> Self {
         Self {
+            env: config.environment(root),
             entry: root.join(config.entry),
             root: root.to_owned(),
             cwd: Some(root.join(config.cwd)),
             args: config.args,
-            env: config.env,
         }
     }
 }
@@ -228,7 +228,7 @@ impl ArtStorm {
                 root,
                 cwd: None,
                 args: Vec::new(),
-                env: BTreeMap::new(),
+                env: RunEnvironment::default(),
             },
             None,
             window,

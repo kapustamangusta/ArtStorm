@@ -85,6 +85,7 @@ struct Picker {
     references: Vec<lsp::Reference>,
     npm_scripts: npm::Scripts,
     node_form: Option<Box<run_config::NodeForm>>,
+    local_form: Option<run_config::LocalForm>,
     rename: Option<refactor::RenameRequest>,
     rename_error: Option<String>,
     selected: usize,
@@ -104,6 +105,7 @@ enum PickerMode {
     NpmScripts,
     RunConfigurations,
     NodeConfiguration,
+    LocalEnvironment,
     AttachDebugger,
     Rename,
 }

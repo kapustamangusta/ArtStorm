@@ -258,6 +258,7 @@ pub(crate) enum Command {
     SelectRunConfiguration,
     NewNodeConfiguration,
     EditNodeConfiguration,
+    LocalEnvironment,
     PreviousField,
     RunConfiguration,
     RunNpmScript,
@@ -426,6 +427,7 @@ commands! {
     SelectRunConfiguration => [] in "ArtStorm" => Command::SelectRunConfiguration; "Выбрать конфигурацию запуска", Project,
     NewNodeConfiguration => [] in "ArtStorm" => Command::NewNodeConfiguration; "Создать конфигурацию отладки Node.js", Project,
     EditNodeConfiguration => ["f4"] in "ArtStorm && PickerInput" => Command::EditNodeConfiguration,
+    LocalEnvironment => [] in "ArtStorm" => Command::LocalEnvironment; "Локальные переменные окружения конфигурации", Project,
     PreviousField => ["shift-tab"] in "ArtStorm && PickerInput" => Command::PreviousField,
     RunConfiguration => [] in "ArtStorm" => Command::RunConfiguration; "Запустить выбранную конфигурацию", Project,
     RunNpmScript => [] in "ArtStorm" => Command::RunNpmScript; "Запустить npm-скрипт", Project,
@@ -786,6 +788,9 @@ impl ArtStorm {
                 }
                 cx.notify();
             }
+            Command::Save if self.picker.as_ref().is_some_and(|p| p.local_form.is_some()) => {
+                self.save_local_environment(window, cx)
+            }
             Command::Save if self.picker.as_ref().is_some_and(|p| p.node_form.is_some()) => {
                 self.save_node_configuration(window, cx)
             }
@@ -848,6 +853,7 @@ impl ArtStorm {
             }
             Command::NewNodeConfiguration => self.open_node_form(false, window, cx),
             Command::EditNodeConfiguration => self.open_node_form(true, window, cx),
+            Command::LocalEnvironment => self.open_local_environment(window, cx),
             Command::RunConfiguration => self.launch_run_configuration(window, cx),
             Command::RunNpmScript => self.open_picker(PickerMode::NpmScripts, window, cx),
             Command::StopNpmScript => self.stop_npm_script(cx),
@@ -1468,6 +1474,12 @@ impl ArtStorm {
         theme: Palette,
     ) -> Option<EditorLayout> {
         let single_line = !matches!(surface, InputSurface::Editor(_));
+        let mask_local = surface == InputSurface::Picker
+            && self
+                .picker
+                .as_ref()
+                .and_then(|picker| picker.local_form.as_ref())
+                .is_some_and(|form| !form.reveal);
         let font_size = if single_line { 14.0 } else { self.font_size };
         let row_height = if single_line {
             bounds.size.height.max(px(24.0))
@@ -1628,7 +1640,10 @@ impl ArtStorm {
             let line = visible.line(display_row);
             let start = document.line_start(line);
             let text = document.line(line);
-            let (display, tabs) = expand_tabs(&text, tab_width);
+            let (mut display, tabs) = expand_tabs(&text, tab_width);
+            if mask_local {
+                display = crate::run_config::LocalForm::masked_input(&display);
+            }
             while highlights
                 .get(highlight_start)
                 .is_some_and(|span| span.range.end <= start)

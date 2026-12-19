@@ -15,13 +15,13 @@ portable-pty = "0.9"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
 tempfile = "3"
 unicode-segmentation.workspace = true
 vt100 = "0.16"
 
 [target.'cfg(windows)'.dependencies]
-sha2 = "0.10"
-windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_JobObjects"] }
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Security_Cryptography", "Win32_System_JobObjects"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }

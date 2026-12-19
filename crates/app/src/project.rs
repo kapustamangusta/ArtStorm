@@ -777,6 +777,7 @@ impl ArtStorm {
             references: Vec::new(),
             npm_scripts: Default::default(),
             node_form: None,
+            local_form: None,
             rename: None,
             rename_error: None,
             selected: 0,
@@ -853,6 +854,12 @@ impl ArtStorm {
             PickerMode::NpmScripts => return picker.filter_npm_scripts(),
             PickerMode::RunConfigurations => return self.filter_run_configurations(),
             PickerMode::AttachDebugger => return,
+            PickerMode::LocalEnvironment => {
+                if let Some(form) = &mut picker.local_form {
+                    form.error = None;
+                }
+                return;
+            }
             PickerMode::NodeConfiguration => {
                 if let Some(form) = &mut picker.node_form {
                     form.error = None;
@@ -964,6 +971,10 @@ impl ArtStorm {
         let Some(picker) = &mut self.picker else {
             return;
         };
+        if picker.mode == PickerMode::LocalEnvironment {
+            self.save_local_environment(window, cx);
+            return;
+        }
         if picker.mode == PickerMode::AttachDebugger {
             self.submit_attach_debugger(window, cx);
             return;

@@ -14,7 +14,7 @@ const LABELS: [&str; 5] = [
     "Входной файл",
     "Рабочая папка",
     "Аргументы",
-    "Окружение",
+    "Общие (env)",
 ];
 
 pub(crate) struct NodeForm {
@@ -93,7 +93,9 @@ impl NodeForm {
 
 impl Picker {
     pub(crate) fn accepts_input(&self) -> bool {
-        self.rename.is_none() && self.node_form.as_ref().is_none_or(|form| !form.saving)
+        self.rename.is_none()
+            && self.node_form.as_ref().is_none_or(|form| !form.saving)
+            && self.local_form.as_ref().is_none_or(|f| !f.saving)
     }
 
     pub(crate) fn selected_node(&self) -> Option<&NodeConfiguration> {
@@ -188,12 +190,22 @@ impl ArtStorm {
     pub(crate) fn node_form_actions(
         &self,
         editable: bool,
+        saved: bool,
         theme: Palette,
         cx: &Context<Self>,
     ) -> Div {
         div()
             .flex()
             .gap_1()
+            .when(saved, |row| {
+                row.child(
+                    button("local-env", "Локально", "", theme)
+                        .aria_label("Локальные переменные окружения")
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.command(Command::LocalEnvironment, window, cx)
+                        })),
+                )
+            })
             .when(editable, |row| {
                 row.child(
                     button("edit-node", "Изменить", "F4", theme).on_click(cx.listener(
@@ -271,7 +283,7 @@ impl ArtStorm {
                     .child(r#"Пример JSON   ["--port", "3000"]   и   {"NODE_ENV":"development"}"#),
             )
             .child(div().text_size(px(12.)).text_color(theme.muted).child(
-                "Значения сохраняются в .artstorm/run.json открытым текстом. Не вводите секреты.",
+                "Общие значения видны в run.json. Секреты добавьте через «Локально» после сохранения.",
             ))
             .when_some(form.error.as_ref(), |panel, error| {
                 panel.child(div().text_color(theme.error).child(error.clone()))

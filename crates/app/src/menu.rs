@@ -568,6 +568,17 @@ impl ArtStorm {
                 .shortcut("F4"),
             );
         }
+        if matches!(result, PickerResult::RunConfiguration(_)) {
+            actions.push(MenuItem::new(
+                "Локальные переменные окружения",
+                move |view, window, cx| {
+                    if let Some(picker) = &mut view.picker {
+                        picker.selected = index;
+                        view.command(Command::LocalEnvironment, window, cx);
+                    }
+                },
+            ));
+        }
         let path = match result {
             PickerResult::File(path) => self.root.as_ref().map(|root| root.join(path)),
             PickerResult::Text(hit) => self.root.as_ref().map(|root| root.join(&hit.path)),

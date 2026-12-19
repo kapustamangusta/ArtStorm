@@ -1048,6 +1048,7 @@ impl ArtStorm {
             PickerMode::NpmScripts => "Запустить npm-скрипт".to_owned(),
             PickerMode::RunConfigurations => "Конфигурации запуска".to_owned(),
             PickerMode::NodeConfiguration => "Конфигурация отладки Node.js".to_owned(),
+            PickerMode::LocalEnvironment => "Локальные переменные окружения".to_owned(),
             PickerMode::AttachDebugger => "Node.js Inspector · Порт на 127.0.0.1".to_owned(),
             PickerMode::References(_) => {
                 format!("Использования символа ({})", picker.references.len())
@@ -1055,7 +1056,8 @@ impl ArtStorm {
             PickerMode::Rename => "Новое имя символа".to_owned(),
         };
         let show_query = picker.rename.is_none() && picker.node_form.is_none();
-        let show_empty = picker.results.is_empty() && picker.node_form.is_none();
+        let show_empty =
+            picker.results.is_empty() && picker.node_form.is_none() && picker.local_form.is_none();
         let fixed_detail = matches!(picker.mode, PickerMode::Commands | PickerMode::Symbols);
         let project_root = self.root.as_deref().or_else(|| {
             self.tab()?
@@ -1232,6 +1234,7 @@ impl ArtStorm {
                                     .when(picker.mode == PickerMode::RunConfigurations, |row| {
                                         row.child(self.node_form_actions(
                                             picker.selected_node().is_some(),
+                                            matches!(picker.results.get(picker.selected), Some(PickerResult::RunConfiguration(_))),
                                             theme,
                                             cx,
                                         ))
@@ -1271,6 +1274,7 @@ impl ArtStorm {
                     .when_some(picker.node_form.as_deref(), |panel, form| {
                         panel.child(self.node_form_fields(form, theme, cx))
                     })
+                    .when_some(picker.local_form.as_ref(), |panel, form| panel.child(form.heading(theme)))
                     .when(show_query, |panel| {
                         panel.child(
                             div()
@@ -1283,6 +1287,7 @@ impl ArtStorm {
                                 .child(self.canvas(InputSurface::Picker, cx)),
                         )
                     })
+                    .when_some(picker.local_form.as_ref(), |panel, form| panel.child(form.controls(theme, cx)))
                     .child(
                         div()
                             .flex()

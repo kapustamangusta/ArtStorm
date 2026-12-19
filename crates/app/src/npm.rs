@@ -19,6 +19,7 @@ pub(crate) struct Script {
     pub directory: PathBuf,
     pub package: String,
     pub args: Vec<String>,
+    pub environment: crate::run_config::RunEnvironment,
 }
 
 impl Script {
@@ -84,6 +85,7 @@ impl Scripts {
                         directory: directory.to_owned(),
                         package: package.clone(),
                         args: Vec::new(),
+                        environment: Default::default(),
                     })
                 }));
         }
@@ -215,6 +217,7 @@ impl ArtStorm {
             package: package_path(&directory, root.as_deref()),
             directory,
             args: Vec::new(),
+            environment: Default::default(),
         };
         if tab.saving {
             self.report("Дождитесь сохранения package.json", cx);
