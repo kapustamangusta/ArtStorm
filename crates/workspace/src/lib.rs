@@ -83,6 +83,10 @@ impl OpenFile {
         self.document.revision() != self.saved_revision || self.document.marked_range().is_some()
     }
 
+    pub fn disk_fingerprint(&self) -> u64 {
+        self.disk_fingerprint
+    }
+
     pub fn matches_disk_snapshot(&self, fingerprint: u64) -> bool {
         !self.dirty() && self.disk_fingerprint == fingerprint
     }

@@ -1,6 +1,8 @@
 use super::{ArtStorm, Command, InputSurface, MenuItem, Palette, basename, button};
 use editor_workspace::git::{IndexAction, revisions::View};
+mod branches;
 mod browser;
+mod conflicts;
 use gpui::{
     Context, Div, FontWeight, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, div,
     prelude::*, px, relative, uniform_list,
@@ -10,6 +12,9 @@ impl ArtStorm {
     pub(super) fn git_panel(&self, theme: Palette, cx: &mut Context<Self>) -> Div {
         let panel = self.git.as_ref().unwrap();
         let container = self.git_container(theme, cx);
+        if panel.branches.is_some() {
+            return container.child(self.branch_panel(theme, cx));
+        }
         if panel.browser.is_some() {
             return container.child(self.git_browser(theme, cx));
         }
@@ -155,6 +160,11 @@ impl ArtStorm {
         let dirty = self.buffers.iter().any(|buffer| buffer.file.dirty());
         let hint = if panel.failed || panel.busy() && !panel.output.is_empty() {
             panel.output.clone()
+        } else if panel.conflict().is_some() {
+            "Выберите результат каждого блока или исправьте файл в редакторе и сохраните."
+                .to_owned()
+        } else if panel.snapshot.merging() && !panel.snapshot.has_conflicts() {
+            "Слияние продолжается. Проверьте индекс и создайте коммит.".to_owned()
         } else if let Some(reason) = panel.snapshot.repository_blocker() {
             reason.to_owned()
         } else if dirty {
@@ -175,7 +185,11 @@ impl ArtStorm {
                     .min_h_0()
                     .child(
                         div()
-                            .w(relative(0.38))
+                            .w(relative(if panel.conflict().is_some() {
+                                0.27
+                            } else {
+                                0.38
+                            }))
                             .max_w(px(360.))
                             .flex_none()
                             .flex()
@@ -210,63 +224,73 @@ impl ArtStorm {
                                 },
                             ),
                     )
-                    .child(self.git_diff(panel.selected.as_deref(), theme, cx)),
+                    .child(if panel.conflict().is_some() {
+                        self.conflict_panel(theme, cx)
+                    } else {
+                        self.git_diff(panel.selected.as_deref(), theme, cx)
+                    }),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .items_center()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(46.))
-                            .relative()
-                            .rounded_sm()
-                            .bg(theme.editor)
-                            .border_1()
-                            .border_color(if focused == InputSurface::GitMessage {
-                                theme.accent
-                            } else {
-                                theme.border
-                            })
-                            .when(panel.message.document.is_empty(), |field| {
-                                field.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(12.))
-                                        .top(px(2.))
-                                        .text_color(theme.muted)
-                                        .truncate()
-                                        .child("Сообщение коммита"),
-                                )
-                            })
-                            .child(self.canvas(InputSurface::GitMessage, cx)),
-                    )
-                    .child(
-                        button(
-                            "git-commit",
-                            &format!("Commit ({staged})"),
-                            &self.shortcut(Command::Commit),
-                            theme,
+            .when(panel.conflict().is_none(), |container| {
+                container.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .items_center()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(46.))
+                                .relative()
+                                .rounded_sm()
+                                .bg(theme.editor)
+                                .border_1()
+                                .border_color(if focused == InputSurface::GitMessage {
+                                    theme.accent
+                                } else {
+                                    theme.border
+                                })
+                                .when(panel.message.document.is_empty(), |field| {
+                                    field.child(
+                                        div()
+                                            .absolute()
+                                            .left(px(12.))
+                                            .top(px(2.))
+                                            .text_color(theme.muted)
+                                            .truncate()
+                                            .child("Сообщение коммита"),
+                                    )
+                                })
+                                .child(self.canvas(InputSurface::GitMessage, cx)),
                         )
-                        .when(ready, |b| {
-                            b.bg(theme.selection)
-                                .text_color(theme.accent)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.command(Command::Commit, window, cx)
-                                }))
-                        })
-                        .when(!ready, |b| b.bg(theme.panel).opacity(0.65).cursor_default()),
-                    ),
-            )
+                        .child(
+                            button(
+                                "git-commit",
+                                &if panel.snapshot.merging() {
+                                    format!("Merge ({staged})")
+                                } else {
+                                    format!("Commit ({staged})")
+                                },
+                                &self.shortcut(Command::Commit),
+                                theme,
+                            )
+                            .when(ready, |b| {
+                                b.bg(theme.selection)
+                                    .text_color(theme.accent)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.command(Command::Commit, window, cx)
+                                    }))
+                            })
+                            .when(!ready, |b| b.bg(theme.panel).opacity(0.65).cursor_default()),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("git-output")
@@ -287,7 +311,7 @@ impl ArtStorm {
     fn git_container(&self, theme: Palette, cx: &mut Context<Self>) -> Div {
         let panel = self.git.as_ref().unwrap();
         let repo = &panel.snapshot.repository;
-        let note = if panel.browser.is_some() {
+        let note = if panel.branches.is_some() || panel.browser.is_some() {
             self.root.as_deref().map(basename).unwrap_or_default()
         } else if repo.as_os_str().is_empty() || panel.busy() && !panel.status.is_empty() {
             panel.status.clone()
@@ -373,6 +397,7 @@ impl ArtStorm {
                     .children(
                         [
                             ("git-changes-tab", "Изменения", None, Command::GitChanges),
+                            ("git-manage-tab", "Ветки", None, Command::ManageBranches),
                             (
                                 "git-history-tab",
                                 "История",
@@ -388,9 +413,15 @@ impl ArtStorm {
                         ]
                         .map(|(id, label, view, command)| {
                             button(id, label, "", theme)
-                                .when(panel.browser.as_ref().map(|b| b.view) == view, |tab| {
-                                    tab.bg(theme.selection).text_color(theme.accent)
-                                })
+                                .when(
+                                    if panel.branches.is_some() {
+                                        command == Command::ManageBranches
+                                    } else {
+                                        command != Command::ManageBranches
+                                            && panel.browser.as_ref().map(|b| b.view) == view
+                                    },
+                                    |tab| tab.bg(theme.selection).text_color(theme.accent),
+                                )
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.command(command, window, cx)
                                 }))
@@ -403,22 +434,27 @@ impl ArtStorm {
                             .text_color(theme.muted)
                             .child(note),
                     )
-                    .when(panel.browser.is_none(), |bar| {
-                        bar.child(index_button(
-                            "stage-file",
-                            "Stage",
-                            IndexAction::Stage,
-                            Command::Stage,
-                            cx,
-                        ))
-                        .child(index_button(
-                            "unstage-file",
-                            "Unstage",
-                            IndexAction::Unstage,
-                            Command::Unstage,
-                            cx,
-                        ))
-                    })
+                    .when(
+                        panel.browser.is_none()
+                            && panel.branches.is_none()
+                            && panel.conflict().is_none(),
+                        |bar| {
+                            bar.child(index_button(
+                                "stage-file",
+                                "Stage",
+                                IndexAction::Stage,
+                                Command::Stage,
+                                cx,
+                            ))
+                            .child(index_button(
+                                "unstage-file",
+                                "Unstage",
+                                IndexAction::Unstage,
+                                Command::Unstage,
+                                cx,
+                            ))
+                        },
+                    )
                     .child(
                         button(
                             "refresh-git",

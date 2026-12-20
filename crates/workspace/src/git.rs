@@ -1,3 +1,5 @@
+pub mod branches;
+pub mod conflicts;
 mod hunks;
 pub mod revisions;
 pub use hunks::{Hunk, update_hunk};
@@ -18,6 +20,7 @@ pub struct Change {
     pub status: String,
     index: Vec<u8>,
     conflict: bool,
+    sides: Option<[Option<String>; 2]>,
     submodule: bool,
 }
 
@@ -41,14 +44,23 @@ pub struct Status {
     pub branch: String,
     pub repository: PathBuf,
     pub staged_count: usize,
+    merge_head: Vec<u8>,
     head: Vec<u8>,
     outside: bool,
     conflicts: bool,
 }
 
 impl Status {
+    pub fn merging(&self) -> bool {
+        !self.merge_head.is_empty()
+    }
+    pub fn has_conflicts(&self) -> bool {
+        self.conflicts
+    }
     pub fn repository_blocker(&self) -> Option<&'static str> {
-        if self.conflicts {
+        if self.conflicts && !self.changes.iter().any(Change::conflict) {
+            Some("Есть конфликты вне проекта. Откройте корень репозитория")
+        } else if self.conflicts {
             Some("Сначала разрешите конфликты Git")
         } else if self.outside {
             Some("В индексе есть файлы вне проекта. Откройте корень репозитория")
@@ -58,8 +70,10 @@ impl Status {
     }
 
     pub fn commit_blocker(&self) -> Option<&'static str> {
-        self.repository_blocker()
-            .or_else(|| (self.staged_count == 0).then_some("Добавьте файлы в индекс через Stage"))
+        self.repository_blocker().or_else(|| {
+            (self.staged_count == 0 && !self.merging())
+                .then_some("Добавьте файлы в индекс через Stage")
+        })
     }
 
     fn staged_entries(&self) -> impl Iterator<Item = (&Path, &[u8])> {
@@ -94,6 +108,13 @@ pub fn status(root: &Path) -> Result<Status> {
         .context("Не удалось получить статус Git")?;
     check(&output, false)?;
     let mut status = parse_status(&output.stdout, prefix)?;
+    let merge = command(root)
+        .args(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])
+        .output()?;
+    if merge.status.code() != Some(1) {
+        check(&merge, false)?;
+        status.merge_head = merge.stdout;
+    }
     status.repository = root
         .ancestors()
         .nth(prefix.iter().filter(|&&b| b == b'/').count())
@@ -168,12 +189,24 @@ fn parse_status(bytes: &[u8], prefix: &[u8]) -> Result<Status> {
         let change = Change {
             path,
             status,
-            index: if count == 9 {
+            index: if conflict {
+                fields[3..10].concat()
+            } else if count == 9 {
                 [fields[4], fields[7]].concat()
             } else {
                 Vec::new()
             },
             conflict,
+            sides: (conflict
+                && fields[3..6]
+                    .iter()
+                    .all(|m| matches!(*m, b"000000" | b"100644" | b"100755")))
+            .then(|| {
+                [8, 9].map(|i| {
+                    (!fields[i].iter().all(|&b| b == b'0'))
+                        .then(|| String::from_utf8_lossy(fields[i]).into_owned())
+                })
+            }),
             submodule: count != 2 && fields[2].starts_with(b"S"),
         };
         result.staged_count += usize::from(change.staged());
@@ -184,6 +217,7 @@ fn parse_status(bytes: &[u8], prefix: &[u8]) -> Result<Status> {
 
 #[derive(Default)]
 pub struct Diff {
+    pub conflict: Option<std::sync::Arc<conflicts::Conflict>>,
     pub sections: Vec<(&'static str, String)>,
     pub hunks: Vec<Hunk>,
     pub truncated: bool,
@@ -192,6 +226,12 @@ pub struct Diff {
 
 pub fn diff(root: &Path, change: &Change) -> Result<Diff> {
     let mut diff = Diff::default();
+    if change.conflict && change.sides.is_some() {
+        let conflict = conflicts::read(root, change)?;
+        diff.fingerprint = conflict.fingerprint();
+        diff.conflict = Some(std::sync::Arc::new(conflict));
+        return Ok(diff);
+    }
     if change.status != "??" {
         for (staged, label) in [(true, "В индексе"), (false, "В рабочей копии")]
         {
@@ -318,6 +358,7 @@ pub fn commit(root: &Path, preview: &Status, message: &str) -> Result<String> {
     let current = status(root)?;
     if current.commit_blocker().is_some()
         || preview.head != current.head
+        || preview.merge_head != current.merge_head
         || preview.branch != current.branch
         || preview.repository != current.repository
         || !preview.staged_entries().eq(current.staged_entries())
@@ -360,10 +401,29 @@ fn check(output: &Output, allow_differences: bool) -> Result<()> {
 
 fn output_text(output: &Output) -> String {
     [&output.stderr, &output.stdout]
-        .map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned())
+        .map(|bytes| redact_urls(String::from_utf8_lossy(bytes).trim()))
         .join("\n")
         .trim()
         .to_owned()
+}
+
+// Remote errors can echo the URL, including embedded credentials.
+fn redact_urls(text: &str) -> String {
+    let mut result = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("://") {
+        result.push_str(before);
+        result.push_str("://");
+        let end = after.find(char::is_whitespace).unwrap_or(after.len());
+        let (url, tail) = after.split_at(end);
+        let host_end = url.find(['/', '?', '#']).unwrap_or(url.len());
+        let start = url[..host_end].rfind('@').map_or(0, |i| i + 1);
+        let end = url.find(['?', '#']).unwrap_or(url.len());
+        result.push_str(&url[start..end]);
+        rest = tail;
+    }
+    result.push_str(rest);
+    result
 }
 
 #[cfg(test)]
@@ -552,6 +612,183 @@ mod tests {
         assert_eq!(latest.len(), 1);
         assert_eq!(latest[0].name, "Empty");
         assert!(compare(root, None, &latest[0])?.files.is_empty());
+        Ok(())
+    }
+
+    fn branch(root: &Path, kind: branches::Kind, name: &str, input: &str) -> Result<String> {
+        let info = branches::load(root)?;
+        let selected = info
+            .branches
+            .iter()
+            .position(|b| b.name == name)
+            .unwrap_or(usize::MAX);
+        let plan = info.plan(kind, selected, input, info.default_remote())?;
+        branches::execute(root, &info, &plan)
+    }
+
+    fn record(root: &Path, value: &str) -> Result<()> {
+        std::fs::write(root.join("файл.txt"), value)?;
+        apply(root, IndexAction::Stage)?;
+        commit(root, &status(root)?, "change")?;
+        Ok(())
+    }
+
+    #[test]
+    fn remote_messages_hide_url_credentials() {
+        assert_eq!(
+            redact_urls("To https://user:token@host/repo?secret=1\nFrom ssh://git@host:2222/path"),
+            "To https://host/repo\nFrom ssh://host:2222/path"
+        );
+    }
+
+    #[test]
+    fn manual_and_whole_file_resolutions_finish_merge() -> Result<()> {
+        use branches::Kind::*;
+        use conflicts::{Choice::*, Resolution, resolve};
+        let dir = repository()?;
+        let root = dir.path();
+        let path = root.join("файл.txt");
+        record(root, "base\n")?;
+        let main = status(root)?.branch;
+        branch(root, Create, "", "topic")?;
+        record(root, "theirs\n")?;
+        branch(root, Switch, &main, "")?;
+        record(root, "ours\n")?;
+        let snapshot = || -> Result<_> {
+            let state = status(root)?;
+            assert!(state.has_conflicts());
+            Ok(diff(root, &state.changes[0])?.conflict.unwrap())
+        };
+        assert!(branch(root, Merge, "topic", "").is_err());
+        let preview = snapshot()?;
+        assert!(resolve(root, &preview, &Resolution::Manual).is_err());
+        std::fs::write(&path, "custom\n")?;
+        resolve(root, snapshot()?.as_ref(), &Resolution::Manual)?;
+        assert_eq!(std::fs::read_to_string(&path)?, "custom\n");
+        assert_eq!(status(root)?.staged_count, 1);
+        branch(root, Abort, "", "")?;
+        assert!(branch(root, Merge, "topic", "").is_err());
+        resolve(root, snapshot()?.as_ref(), &Resolution::Whole(Theirs))?;
+        assert_eq!(std::fs::read_to_string(&path)?, "theirs\n");
+        branch(root, Abort, "", "")?;
+        assert!(branch(root, Merge, "topic", "").is_err());
+        resolve(root, snapshot()?.as_ref(), &Resolution::Whole(Ours))?;
+        let state = status(root)?;
+        assert_eq!(state.staged_count, 0);
+        assert!(state.merging());
+        commit(root, &state, "keep ours")?;
+        assert!(!status(root)?.merging());
+        assert_eq!(std::fs::read_to_string(&path)?, "ours\n");
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_incoming_deletion_and_reject_stale_plan() -> Result<()> {
+        use branches::Kind::*;
+        use conflicts::{Choice, Resolution, resolve};
+        let dir = repository()?;
+        let root = dir.path();
+        let path = root.join("файл.txt");
+        record(root, "base\n")?;
+        let info = branches::load(root)?;
+        let plan = info.plan(Create, 0, "stale", 0)?;
+        branch(root, Create, "", "remove")?;
+        std::fs::remove_file(&path)?;
+        apply(root, IndexAction::Stage)?;
+        commit(root, &status(root)?, "remove")?;
+        branch(root, Switch, &info.current, "")?;
+        record(root, "modified\n")?;
+        assert!(branches::execute(root, &info, &plan).is_err());
+        assert!(branch(root, Merge, "remove", "").is_err());
+        let state = status(root)?;
+        let preview = diff(root, &state.changes[0])?.conflict.unwrap();
+        assert!(preview.deleted(Choice::Theirs));
+        resolve(root, &preview, &Resolution::Whole(Choice::Theirs))?;
+        assert!(!path.exists());
+        assert!(!status(root)?.has_conflicts());
+        Ok(())
+    }
+
+    #[test]
+    fn branch_lifecycle_and_conflict_resolution() -> Result<()> {
+        use branches::Kind::*;
+        use conflicts::{Choice::*, Resolution, resolve};
+        let dir = repository()?;
+        let root = dir.path();
+        let text = |s: &str| format!("{s}1\n1\n2\n3\n4\n5\n6\n7\n8\n{s}2\n");
+        record(root, &text("base"))?;
+        let main = status(root)?.branch;
+        branch(root, Create, "", "topic")?;
+        record(root, &text("theirs"))?;
+        branch(root, Rename, "topic", "feature/тест")?;
+        branch(root, Switch, &main, "")?;
+        assert!(branch(root, Delete, "feature/тест", "").is_err());
+        record(root, &text("ours"))?;
+        assert!(branch(root, Merge, "feature/тест", "").is_err());
+        let state = status(root)?;
+        assert!(state.merging() && state.has_conflicts());
+        let conflict = diff(root, &state.changes[0])?.conflict.unwrap();
+        assert_eq!(conflict.blocks.len(), 2);
+        let choices = Resolution::Blocks(vec![Ours, Theirs]);
+        let path = root.join("файл.txt");
+        let raw = std::fs::read(&path)?;
+        std::fs::write(&path, "manual")?;
+        assert!(resolve(root, &conflict, &choices).is_err());
+        assert_eq!(std::fs::read_to_string(&path)?, "manual");
+        std::fs::write(&path, raw)?;
+        resolve(root, &conflict, &choices)?;
+        assert_eq!(
+            std::fs::read_to_string(&path)?,
+            text("ours").replace("ours2", "theirs2")
+        );
+        let state = status(root)?;
+        assert!(!state.has_conflicts());
+        commit(root, &state, "merge")?;
+        branch(root, Delete, "feature/тест", "")?;
+        Ok(())
+    }
+
+    #[test]
+    fn push_fetch_pull_and_abort_conflict_without_force() -> Result<()> {
+        use branches::Kind::*;
+        let bare = tempfile::tempdir()?;
+        check(
+            &command(bare.path())
+                .args(["init", "--bare", "-q"])
+                .output()?,
+            false,
+        )?;
+        let one = repository()?;
+        let two = repository()?;
+        for dir in [&one, &two] {
+            check(
+                &command(dir.path())
+                    .args(["remote", "add", "origin"])
+                    .arg(bare.path())
+                    .output()?,
+                false,
+            )?;
+        }
+        let root = one.path();
+        record(root, "base\n")?;
+        let main = status(root)?.branch;
+        branch(root, Push, "", "")?;
+        let other = two.path();
+        branch(other, Fetch, "", "")?;
+        branch(other, Switch, &format!("origin/{main}"), "")?;
+        record(other, "pushed\n")?;
+        branch(other, Push, "", "")?;
+        branch(root, Pull, "", "")?;
+        assert_eq!(std::fs::read_to_string(root.join("файл.txt"))?, "pushed\n");
+        record(root, "ours\n")?;
+        record(other, "theirs\n")?;
+        branch(other, Push, "", "")?;
+        assert!(branch(root, Push, "", "").is_err());
+        assert!(branch(root, Pull, "", "").is_err());
+        assert!(status(root)?.has_conflicts());
+        branch(root, Abort, "", "")?;
+        assert_eq!(std::fs::read_to_string(root.join("файл.txt"))?, "ours\n");
+        assert!(!status(root)?.merging());
         Ok(())
     }
 

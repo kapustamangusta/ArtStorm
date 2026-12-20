@@ -210,6 +210,10 @@ impl ArtStorm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.git.as_ref().is_some_and(|p| p.writing) {
+            self.report("Дождитесь завершения операции Git", cx);
+            return;
+        }
         if self.root.as_ref() != Some(&root) {
             self.project_settings = ProjectSettings::default();
             self.reset_terminals(window, cx);
@@ -635,6 +639,10 @@ impl ArtStorm {
     ) -> Option<Task<bool>> {
         if self.active_pane().selected == Some(id) {
             self.finish_input_composition(window, cx);
+        }
+        if self.git.as_ref().is_some_and(|p| p.writing) {
+            self.report("Дождитесь завершения операции Git перед сохранением", cx);
+            return None;
         }
         let tab = self.buffer_mut(id)?;
         if tab.saving || !tab.file.dirty() {

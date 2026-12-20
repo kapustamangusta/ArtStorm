@@ -57,10 +57,12 @@ impl ArtStorm {
         if self.bottom_tool != Some(BottomTool::Git) {
             self.toggle_bottom_tool(BottomTool::Git, window, cx);
         }
+        self.finish_input_composition(window, cx);
         let panel = self.git.get_or_insert_with(GitPanel::default);
         if panel.operation.is_some() {
             return;
         }
+        panel.branches = None;
         panel.status_task = None;
         panel.diff_task = None;
         panel.diff = None;

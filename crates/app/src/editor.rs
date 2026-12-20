@@ -2,7 +2,14 @@ use std::ops::Range;
 
 use editor_core::{Cursor, Document, Selection};
 use editor_language::{BlockRange, Highlight, Language, lsp};
-use editor_workspace::{git::IndexAction, normalize};
+use editor_workspace::{
+    git::{
+        IndexAction,
+        branches::Kind as BranchOp,
+        conflicts::{Choice, Resolution},
+    },
+    normalize,
+};
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Div, ElementInputHandler,
     EntityInputHandler, Font, HitboxBehavior, Hsla, KeyBinding, MouseButton, MouseDownEvent,
@@ -269,6 +276,9 @@ pub(crate) enum Command {
     GitHistory,
     GitBranches,
     GitChanges,
+    ManageBranches,
+    Branch(BranchOp),
+    ResolveBlock(Choice),
     MoveHunk(isize),
     ApplyHunk,
     Stage,
@@ -317,6 +327,8 @@ pub(crate) enum Command {
 #[derive(Clone, Copy)]
 enum CommandScope {
     Global,
+    BranchTools,
+    Conflict,
     Hunks,
     Stage,
     Unstage,
@@ -341,6 +353,8 @@ enum CommandScope {
 
 #[derive(Default)]
 struct CommandContext {
+    branch_tools: bool,
+    conflict: bool,
     hunks: bool,
     stage: bool,
     unstage: bool,
@@ -373,6 +387,8 @@ impl PaletteCommand {
     fn is_available(&self, context: &CommandContext) -> bool {
         match self.scope {
             CommandScope::Global => true,
+            CommandScope::BranchTools => context.branch_tools,
+            CommandScope::Conflict => context.conflict,
             CommandScope::Hunks => context.hunks,
             CommandScope::Stage => context.stage,
             CommandScope::Unstage => context.unstage,
@@ -479,6 +495,19 @@ commands! {
     Format => ["ctrl-shift-i"] => Command::Format; "Форматировать файл", Formatting,
     Project => ["alt-1"] in "ArtStorm" => Command::Project; "Переключить панель проекта", Global,
     OpenCommit => ["ctrl-k"] in "ArtStorm && WorkspaceInput && !PickerInput" => Command::OpenCommit; "Git · Подготовить коммит", Project,
+    ManageBranches => ["ctrl-alt-v"] in "ArtStorm && WorkspaceInput && !PickerInput" => Command::ManageBranches; "Git · Управление ветками", Project,
+    GitPush => ["ctrl-shift-k"] in "ArtStorm && WorkspaceInput && !PickerInput" => Command::Branch(BranchOp::Push); "Git · Push текущей ветки", Project,
+    GitPull => ["ctrl-t"] in "ArtStorm && WorkspaceInput && !PickerInput" => Command::Branch(BranchOp::Pull); "Git · Pull текущей ветки", Project,
+    GitFetch => [] => Command::Branch(BranchOp::Fetch); "Git · Fetch", Project,
+    GitCreate => [] => Command::Branch(BranchOp::Create); "Git · Создать ветку и перейти", BranchTools,
+    GitSwitch => [] => Command::Branch(BranchOp::Switch); "Git · Переключиться на ветку", BranchTools,
+    GitRename => [] => Command::Branch(BranchOp::Rename); "Git · Переименовать ветку", BranchTools,
+    GitDelete => [] => Command::Branch(BranchOp::Delete); "Git · Удалить ветку", BranchTools,
+    GitMerge => [] => Command::Branch(BranchOp::Merge); "Git · Слить ветку с текущей", BranchTools,
+    GitAbort => [] => Command::Branch(BranchOp::Abort); "Git · Отменить слияние", BranchTools,
+    TakeOurs => ["alt-o"] in "ArtStorm && GitInput" => Command::ResolveBlock(Choice::Ours); "Git · Выбрать наш блок", Conflict,
+    TakeTheirs => ["alt-i"] in "ArtStorm && GitInput" => Command::ResolveBlock(Choice::Theirs); "Git · Выбрать входящий блок", Conflict,
+    TakeBoth => ["alt-b"] in "ArtStorm && GitInput" => Command::ResolveBlock(Choice::Both); "Git · Выбрать оба блока", Conflict,
     GitChanges => ["ctrl-alt-g"] in "ArtStorm && WorkspaceInput && !PickerInput" => Command::GitChanges; "Git · Изменения", Project,
     GitHistory => ["ctrl-alt-h"] in "ArtStorm && WorkspaceInput && !PickerInput" => Command::GitHistory; "Git · История коммитов", Project,
     GitBranches => ["ctrl-alt-b"] in "ArtStorm && WorkspaceInput && !PickerInput" => Command::GitBranches; "Git · Сравнить ветки", Project,
@@ -598,6 +627,10 @@ impl ArtStorm {
             .as_ref()
             .filter(|_| self.bottom_tool == Some(crate::ui::BottomTool::Git));
         CommandContext {
+            branch_tools: git.is_some_and(|p| p.branches.is_some() && !p.busy()),
+            conflict: git.is_some_and(|p| {
+                p.conflict().is_some() && !p.decisions.choices.is_empty() && !p.busy()
+            }),
             hunks: git.is_some_and(|p| {
                 !p.busy() && p.diff.as_ref().is_some_and(|diff| !diff.hunks.is_empty())
             }),
@@ -726,6 +759,11 @@ impl ArtStorm {
             }
         }
         let surface = self.input_surface();
+        if matches!(surface, InputSurface::GitList | InputSurface::GitMessage)
+            && self.branch_key(command, window, cx)
+        {
+            return;
+        }
         if surface == InputSurface::GitList && self.git_browse_key(command, window, cx) {
             return;
         }
@@ -982,9 +1020,40 @@ impl ArtStorm {
                 window,
                 cx,
             ),
+            Command::ManageBranches => self.show_branches(None, window, cx),
+            Command::Branch(kind) => self.branch_action(kind, window, cx),
+            Command::ResolveBlock(choice) => self.choose_block(choice, cx),
             Command::GitChanges => self.git_view(None, window, cx),
-            Command::MoveHunk(step) => self.move_hunk(step, cx),
+            Command::MoveHunk(step) => {
+                if let Some(p) = &mut self.git
+                    && !p.decisions.choices.is_empty()
+                    && p.conflict().is_some()
+                {
+                    p.decisions.index = p
+                        .decisions
+                        .index
+                        .saturating_add_signed(step)
+                        .min(p.decisions.choices.len() - 1);
+                    cx.notify();
+                } else {
+                    self.move_hunk(step, cx)
+                }
+            }
             Command::ApplyHunk => {
+                if let Some(p) = &self.git
+                    && let Some(conflict) = p.conflict()
+                {
+                    if conflict.manual {
+                        self.resolve_conflict(Resolution::Manual, window, cx);
+                    } else if !p.decisions.choices.is_empty()
+                        && let Some(choices) = p.decisions.choices.iter().copied().collect()
+                    {
+                        self.resolve_conflict(Resolution::Blocks(choices), window, cx);
+                    } else {
+                        self.report("Выберите результат для каждого блока", cx);
+                    }
+                    return;
+                }
                 if let Some(index) = self.git.as_ref().and_then(|p| p.hunk) {
                     self.apply_hunk(index, window, cx);
                 } else {
@@ -1319,7 +1388,7 @@ impl ArtStorm {
             InputSurface::GitMessage | InputSurface::Find(_) => {
                 let field = match surface {
                     InputSurface::Find(field) => self.find.as_ref()?.field(field),
-                    _ => &self.git.as_ref()?.message,
+                    _ => self.git.as_ref()?.field(),
                 };
                 field
                     .layout
@@ -1598,7 +1667,7 @@ impl ArtStorm {
                         InputSurface::GitList => {}
                         InputSurface::GitMessage => {
                             if let Some(panel) = &mut view.git {
-                                panel.message.layout = Some(layout);
+                                panel.field_mut().layout = Some(layout);
                             }
                         }
                         InputSurface::Find(field) => {
@@ -1734,7 +1803,7 @@ impl ArtStorm {
                 InputSurface::GitMessage | InputSurface::Find(_) => {
                     let field = match surface {
                         InputSurface::Find(field) => self.find.as_ref()?.field(field),
-                        _ => &self.git.as_ref()?.message,
+                        _ => self.git.as_ref()?.field(),
                     };
                     (
                         &field.document,
@@ -2130,6 +2199,22 @@ mod tests {
             matching_actions(editor, "ctrl-alt-b"),
             ["artstorm::GitBranches"]
         );
+        for (key, action) in [
+            ("ctrl-alt-v", "artstorm::ManageBranches"),
+            ("ctrl-shift-k", "artstorm::GitPush"),
+            ("ctrl-t", "artstorm::GitPull"),
+        ] {
+            assert_eq!(matching_actions(editor, key), [action]);
+            assert!(matching_actions(InputSurface::Picker, key).is_empty());
+        }
+        for (key, action) in [
+            ("alt-o", "artstorm::TakeOurs"),
+            ("alt-i", "artstorm::TakeTheirs"),
+            ("alt-b", "artstorm::TakeBoth"),
+        ] {
+            assert_eq!(matching_actions(InputSurface::GitList, key), [action]);
+            assert!(matching_actions(editor, key).is_empty());
+        }
         assert!(matching_actions(InputSurface::Picker, "ctrl-alt-g").is_empty());
         assert!(matching_actions(editor, "ctrl-alt-enter").is_empty());
         assert_eq!(
@@ -2779,6 +2864,12 @@ impl ArtStorm {
     fn input_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
         let text = normalize(text);
         match self.input_surface() {
+            InputSurface::GitMessage
+                if self.git.as_ref().is_some_and(|p| p.branches.is_some())
+                    && text.contains(['\n', '\t']) =>
+            {
+                text.replace(['\n', '\t'], " ").into()
+            }
             InputSurface::Picker if text.contains(['\n', '\t']) => {
                 text.replace(['\n', '\t'], " ").into()
             }

@@ -1,4 +1,5 @@
 mod browser;
+mod operations;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -9,6 +10,10 @@ use crate::{ArtStorm, editor::InputSurface, find::FieldInput, ui::BottomTool};
 
 #[derive(Default)]
 pub(crate) struct GitPanel {
+    pub branches: Option<operations::BranchPanel>,
+    pub decisions: operations::Decisions,
+    drafts: std::collections::HashMap<PathBuf, (u64, operations::Decisions)>,
+    pub writing: bool,
     pub browser: Option<browser::Browser>,
     pub hunk: Option<usize>,
     pub diff_scroll: gpui::UniformListScrollHandle,
@@ -40,11 +45,15 @@ impl GitPanel {
     }
 
     pub fn busy(&self) -> bool {
-        self.operation.is_some() || self.status_task.is_some()
+        self.operation.is_some() || self.loading()
+    }
+
+    pub fn loading(&self) -> bool {
+        self.status_task.is_some()
     }
 
     pub fn can_update(&self, action: IndexAction) -> bool {
-        if self.browser.is_some() || self.busy() || self.diff.is_none() {
+        if self.branches.is_some() || self.browser.is_some() || self.busy() || self.diff.is_none() {
             return false;
         }
         let Some(index) = self.selected_index() else {
@@ -58,7 +67,7 @@ impl GitPanel {
     }
 
     pub fn commit_blocker(&self) -> Option<&'static str> {
-        if self.browser.is_some() {
+        if self.branches.is_some() || self.browser.is_some() {
             return Some("Откройте изменения");
         }
         self.snapshot.commit_blocker().or_else(|| {
@@ -83,6 +92,12 @@ impl ArtStorm {
         if self.bottom_tool != Some(BottomTool::Git) {
             return;
         }
+        if surface == InputSurface::GitMessage
+            && self.git.as_ref().is_some_and(|p| p.conflict().is_some())
+        {
+            self.report("Сначала разрешите конфликт", cx);
+            return;
+        }
         self.release_input(window, cx);
         self.suggestions = None;
         if let Some(panel) = &mut self.git {
@@ -96,7 +111,11 @@ impl ArtStorm {
         if self.bottom_tool != Some(BottomTool::Git) {
             self.toggle_git(window, cx);
         }
-        if self.git.as_ref().is_some_and(|p| p.browser.is_some()) {
+        if self
+            .git
+            .as_ref()
+            .is_some_and(|p| p.browser.is_some() || p.branches.is_some())
+        {
             self.git_view(None, window, cx);
         }
         self.focus_git(InputSurface::GitMessage, window, cx);
@@ -164,7 +183,7 @@ impl ArtStorm {
         let (Some(root), Some(panel)) = (self.root.clone(), &mut self.git) else {
             return;
         };
-        if panel.busy() || panel.browser.is_some() {
+        if panel.busy() || panel.browser.is_some() || panel.branches.is_some() {
             return;
         }
         let (label, task) = if let Some(action) = action {
@@ -253,6 +272,10 @@ impl ArtStorm {
     }
 
     pub fn refresh_git(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.git.as_ref().is_some_and(|p| p.branches.is_some()) {
+            self.load_branches(None, window, cx);
+            return;
+        }
         if self.git.as_ref().is_some_and(|p| p.browser.is_some()) {
             self.load_revisions(false, window, cx);
             return;
@@ -291,13 +314,22 @@ impl ArtStorm {
                 match result {
                     Ok(snapshot) => {
                         let changes = &snapshot.changes;
+                        panel.drafts.retain(|path, _| {
+                            changes
+                                .iter()
+                                .any(|change| change.conflict() && change.path == *path)
+                        });
                         panel.status = if changes.is_empty() {
                             "Нет изменений".to_owned()
                         } else {
                             String::new()
                         };
+                        let preferred = preferred
+                            .and_then(|path| changes.iter().position(|change| change.path == path));
                         let selected = preferred
-                            .and_then(|path| changes.iter().position(|change| change.path == path))
+                            .filter(|&i| changes[i].conflict())
+                            .or_else(|| changes.iter().position(Change::conflict))
+                            .or(preferred)
                             .or_else(|| (!changes.is_empty()).then_some(0));
                         panel.snapshot = Arc::new(snapshot);
                         if let Some(index) = selected {
@@ -352,7 +384,22 @@ impl ArtStorm {
                 let Some(panel) = &mut view.git else { return };
                 match result {
                     Ok(diff) => {
-                        panel.diff_status = if diff.sections.is_empty() {
+                        panel.decisions = operations::Decisions::default();
+                        if let Some(conflict) = &diff.conflict {
+                            if panel.focus.is_some() {
+                                panel.focus = Some(InputSurface::GitList);
+                            }
+                            panel.decisions = panel
+                                .drafts
+                                .get(&conflict.change.path)
+                                .filter(|(fingerprint, _)| *fingerprint == diff.fingerprint)
+                                .map(|(_, draft)| draft.clone())
+                                .unwrap_or_else(|| operations::Decisions {
+                                    index: 0,
+                                    choices: vec![None; conflict.blocks.len()],
+                                });
+                        }
+                        panel.diff_status = if diff.sections.is_empty() && diff.conflict.is_none() {
                             "Нет текстовых изменений для показа".to_owned()
                         } else {
                             String::new()
