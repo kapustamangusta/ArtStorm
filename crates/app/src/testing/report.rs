@@ -20,6 +20,8 @@ pub(super) enum Status {
 impl Status {
     fn from_report(value: &str, framework: Framework) -> Self {
         match value {
+            // Jest marks a successful file with excluded tests as focused.
+            "focused" if framework == Framework::Jest => Self::Passed,
             "pending" if framework == Framework::Jest => Self::Skipped,
             "passed" => Self::Passed,
             "failed" => Self::Failed,
@@ -267,7 +269,7 @@ pub(super) fn parse(
     Ok(report)
 }
 
-fn resolve_path(file: &str, package: &Path) -> Option<PathBuf> {
+pub(super) fn resolve_path(file: &str, package: &Path) -> Option<PathBuf> {
     if file.starts_with("file:") {
         lsp::uri_path(file)
     } else {
@@ -280,7 +282,7 @@ fn resolve_path(file: &str, package: &Path) -> Option<PathBuf> {
     }
 }
 
-fn workspace_file(path: &Path, root: &Path) -> Option<PathBuf> {
+pub(super) fn workspace_file(path: &Path, root: &Path) -> Option<PathBuf> {
     let path = dunce_path(path).ok()?;
     let relative = path.strip_prefix(root).ok()?;
     (!relative.iter().any(|part| part == "node_modules") && path.is_file()).then_some(path)
@@ -307,6 +309,27 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn successful_jest_file_with_a_name_filter_is_complete() {
+        let data = serde_json::json!({"success": true, "testResults": [{
+            "name": "a.test.js", "status": "focused", "assertionResults": [
+                {"fullName":"selected","title":"selected","status":"passed"},
+                {"fullName":"other","title":"other","status":"pending"}
+            ]
+        }]});
+        let root = Path::new("pkg");
+        let report = parse(
+            &serde_json::to_vec(&data).unwrap(),
+            root,
+            root,
+            &BTreeSet::from(["selected".into()]),
+            Framework::Jest,
+        )
+        .unwrap();
+        assert!(report.rows[0].status == Status::Passed);
+        assert_eq!(report.rows[0].tests, 1);
+    }
 
     #[test]
     fn jest_pending_and_todo_are_skipped_and_locations_survive() {

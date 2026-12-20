@@ -5,37 +5,44 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::BackgroundExecutor;
 
 use super::{
+    coverage::Coverage,
     framework::{Framework, Runner},
     report::{self, Report, Row, Status},
 };
 
 const LOG_LIMIT: u64 = 128 * 1024;
-const REPORT_LIMIT: u64 = 32 * 1024 * 1024;
+pub(super) const REPORT_LIMIT: u64 = 32 * 1024 * 1024;
 
 pub(super) struct Target {
     pub package: PathBuf,
     filters: Vec<Filter>,
+    coverage: bool,
 }
 
 #[derive(Default)]
-struct Filter {
+pub(super) struct Filter {
     file: Option<PathBuf>,
     names: BTreeSet<String>,
 }
 
 impl Target {
-    pub fn all(package: PathBuf) -> Self {
+    pub(super) fn from_source(package: PathBuf, filter: Filter, coverage: bool) -> Self {
         Self {
             package,
-            filters: vec![Filter::default()],
+            filters: vec![filter],
+            coverage,
         }
+    }
+
+    pub fn all(package: PathBuf, coverage: bool) -> Self {
+        Self::from_source(package, Filter::default(), coverage)
     }
 
     pub fn selected(package: PathBuf, rows: &[Row], index: usize) -> Option<Self> {
@@ -50,6 +57,7 @@ impl Target {
         };
         Some(Self {
             package,
+            coverage: false,
             filters: vec![Filter {
                 file: Some(row.file.clone()),
                 names,
@@ -79,12 +87,35 @@ impl Target {
                 names,
             })
             .collect::<Vec<_>>();
-        (!filters.is_empty()).then_some(Self { package, filters })
+        (!filters.is_empty()).then_some(Self {
+            package,
+            filters,
+            coverage: false,
+        })
     }
 }
 
 impl Filter {
-    fn pattern(&self) -> Option<String> {
+    pub(super) fn from_call(
+        file: &Path,
+        calls: &[editor_language::TestCall],
+        index: usize,
+    ) -> Option<Self> {
+        let call = calls.get(index)?;
+        let names: BTreeSet<_> = calls[index..]
+            .iter()
+            .take_while(|child| child.bytes.start < call.bytes.end)
+            .filter(|child| !child.suite)
+            .map(|child| child.name.clone())
+            .collect();
+        // An empty filter would run the whole file.
+        (!names.is_empty()).then(|| Self {
+            file: Some(file.to_owned()),
+            names,
+        })
+    }
+
+    pub(super) fn pattern(&self) -> Option<String> {
         if self.names.is_empty() {
             return None;
         }
@@ -113,6 +144,7 @@ impl Filter {
 pub(super) struct Finished {
     pub framework: Option<Framework>,
     pub report: Option<Report>,
+    pub coverage: Option<Result<Coverage, String>>,
     pub log: String,
     pub error: Option<String>,
     pub stopped: bool,
@@ -147,7 +179,7 @@ pub(super) async fn execute(
             break;
         }
         let _ = progress.try_send((runner.framework, index + 1, target.filters.len()));
-        let part = execute_run(root, &target.package, &runner, filter, cancelled, &executor)
+        let part = execute_run(root, target, &runner, filter, cancelled, &executor)
             .await
             .unwrap_or_else(|error| Finished {
                 error: Some(format!("{error:#}")),
@@ -170,7 +202,7 @@ pub(super) async fn execute(
                 .ceil_char_boundary(result.log.len() - LOG_LIMIT as usize);
             result.log.replace_range(..start, "…\n");
         }
-        if part.stopped {
+        if part.stopped || cancelled.load(Ordering::Acquire) {
             result.stopped = true;
             break;
         }
@@ -181,6 +213,7 @@ pub(super) async fn execute(
             });
         }
         if let Some(report) = part.report {
+            result.coverage = part.coverage;
             if let Some(combined) = &mut result.report {
                 combined.append(report);
             } else {
@@ -194,18 +227,20 @@ pub(super) async fn execute(
     if result.stopped || result.error.is_some() {
         // A partial batch must not silently remove outstanding failures.
         result.report = None;
+        result.coverage = None;
     }
     result
 }
 
 async fn execute_run(
     root: &Path,
-    package: &Path,
+    target: &Target,
     runner: &Runner,
     filter: &Filter,
     cancelled: &AtomicBool,
     executor: &BackgroundExecutor,
 ) -> Result<Finished> {
+    let package = &target.package;
     let framework = runner.framework;
     let label = framework.label();
     let work = tempfile::tempdir()?;
@@ -254,6 +289,10 @@ await import(pathToFileURL(process.argv[1]).href);
     }
     command.arg(&runner.path);
     framework.configure(&mut command, &report_path, filter.file.as_deref());
+    let coverage_dir = work.path().join("coverage");
+    if target.coverage {
+        framework.configure_coverage(&mut command, &coverage_dir);
+    }
     command
         .current_dir(package)
         .stdin(Stdio::null())
@@ -263,6 +302,7 @@ await import(pathToFileURL(process.argv[1]).href);
         command.arg("--testNamePattern").arg(pattern);
     }
 
+    let started = SystemTime::now();
     let status = if cancelled.load(Ordering::Acquire) {
         None
     } else {
@@ -298,10 +338,9 @@ await import(pathToFileURL(process.argv[1]).href);
     let Some(status) = status else {
         return Ok(Finished {
             framework: Some(framework),
-            report: None,
             log,
-            error: None,
             stopped: true,
+            ..Default::default()
         });
     };
     match load_report(
@@ -312,24 +351,40 @@ await import(pathToFileURL(process.argv[1]).href);
         &filter.names,
         framework,
     ) {
-        Ok(report) => {
+        Ok(mut report) => {
+            let coverage = target.coverage.then(|| {
+                Coverage::load(&coverage_dir.join("lcov.info"), root, package, started)
+                    .map_err(|error| format!("Покрытие недоступно. {error:#}"))
+            });
+            // Vitest can write a successful test JSON before checking coverage
+            // thresholds. Keep both complete reports and flag the failed run.
+            if !status.success() && matches!(coverage, Some(Ok(_))) {
+                report.success = false;
+            }
             let error = (!status.success() && report.success)
                 .then(|| format!("{label} завершился с ошибкой ({status}). Подробности в выводе."));
             Ok(Finished {
                 framework: Some(framework),
                 report: Some(report),
+                coverage,
                 log,
                 error,
                 stopped: false,
             })
         }
-        Err(error) => Ok(Finished {
-            framework: Some(framework),
-            report: None,
-            log,
-            error: Some(format!("Нет отчёта {label} ({status}): {error:#}")),
-            stopped: false,
-        }),
+        Err(error) => {
+            let hint = if target.coverage && framework == Framework::Vitest {
+                " Проверьте, установлен ли провайдер покрытия для вашей версии Vitest (по умолчанию @vitest/coverage-v8)."
+            } else {
+                ""
+            };
+            Ok(Finished {
+                framework: Some(framework),
+                log,
+                error: Some(format!("Нет отчёта {label} ({status}): {error:#}.{hint}")),
+                ..Default::default()
+            })
+        }
     }
 }
 
@@ -391,6 +446,125 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    #[ignore = "requires Node.js and ARTSTORM_VITEST_ROOT / ARTSTORM_JEST_ROOT with local runners"]
+    fn coverage_with_local_runners() -> Result<()> {
+        let platform = gpui_platform::current_platform(true);
+        let executor = platform.background_executor();
+        for (framework, env, ext, imports) in [
+            (
+                Framework::Vitest,
+                "ARTSTORM_VITEST_ROOT",
+                "ts",
+                "import { test, expect } from 'vitest'; import { sign } from './math'",
+            ),
+            (
+                Framework::Jest,
+                "ARTSTORM_JEST_ROOT",
+                "js",
+                "const { sign } = require('./math')",
+            ),
+        ] {
+            let root = editor_workspace::dunce_path(Path::new(&std::env::var(env)?))?;
+            let temp = tempfile::Builder::new()
+                .prefix("coverage test ")
+                .tempdir_in(&root)?;
+            let package = temp.path();
+            fs::write(package.join("package.json"), "{}")?;
+            let source = package.join(format!("math.{ext}"));
+            let declaration = if framework == Framework::Vitest {
+                "export function sign(n: number)"
+            } else {
+                "exports.sign = function(n)"
+            };
+            fs::write(
+                &source,
+                format!("{declaration} {{\n  if (n > 0) {{\n    return 1\n  }}\n  return -1\n}}\n"),
+            )?;
+            let tests = package.join(format!("math.test.{ext}"));
+            fs::write(
+                &tests,
+                format!(
+                    "{imports}\ntest('positive', () => expect(sign(3)).toBe(1))\ntest('failure', () => expect(sign(3)).toBe(0))\n"
+                ),
+            )?;
+            let run = |target: Target| {
+                let (progress, _) = async_channel::unbounded();
+                platform.foreground_executor().block_on(execute(
+                    &root,
+                    &target,
+                    Some(framework),
+                    &AtomicBool::new(false),
+                    executor.clone(),
+                    progress,
+                ))
+            };
+            let all = run(Target::all(package.to_owned(), true));
+            ensure!(all.error.is_none(), "{:?} {}", all.error, all.log);
+            assert_eq!(all.report.unwrap().counts.failed, 1);
+            let file = editor_workspace::OpenFile::load(&source)?;
+            let coverage = all.coverage.unwrap().map_err(anyhow::Error::msg)?;
+            let mapped = coverage.source(&file).unwrap();
+            assert_eq!(mapped.line(3), Some(crate::testing::CoverageLine::Covered));
+            assert_eq!(mapped.line(5), Some(crate::testing::CoverageLine::Missed));
+            let filter = Filter {
+                file: Some(tests),
+                names: BTreeSet::from(["positive".to_owned()]),
+            };
+            let selected = run(Target::from_source(package.to_owned(), filter, true));
+            ensure!(
+                selected.error.is_none(),
+                "{:?} {}",
+                selected.error,
+                selected.log
+            );
+            assert!(selected.report.unwrap().success);
+            assert!(selected.coverage.unwrap().is_ok());
+            assert!(!package.join("coverage").exists());
+            let config = match framework {
+                Framework::Vitest => (
+                    "vitest.config.mjs",
+                    "export default { test: { coverage: { thresholds: { lines: 100 } } } }",
+                ),
+                Framework::Jest => (
+                    "jest.config.cjs",
+                    "module.exports = { coverageThreshold: { global: { lines: 100 } } }",
+                ),
+            };
+            fs::write(package.join(config.0), config.1)?;
+            fs::write(
+                package.join(format!("math.test.{ext}")),
+                format!("{imports}\ntest('positive', () => expect(sign(3)).toBe(1))\n"),
+            )?;
+            let threshold = run(Target::all(package.to_owned(), true));
+            ensure!(
+                threshold.error.is_none(),
+                "{:?} {}",
+                threshold.error,
+                threshold.log
+            );
+            let report = threshold.report.unwrap();
+            assert!(!report.success);
+            assert_eq!(report.counts.passed, 1);
+            assert!(threshold.coverage.unwrap().is_ok());
+            fs::write(
+                package.join(format!("math.test.{ext}")),
+                format!(
+                    "{imports}\ntest('both', () => {{ expect(sign(3)).toBe(1); expect(sign(0)).toBe(-1) }})\n"
+                ),
+            )?;
+            let fixed = run(Target::all(package.to_owned(), true));
+            ensure!(fixed.error.is_none(), "{:?} {}", fixed.error, fixed.log);
+            assert!(fixed.report.unwrap().success);
+            let fixed = fixed.coverage.unwrap().map_err(anyhow::Error::msg)?;
+            assert_eq!(
+                fixed.source(&file).unwrap().line(5),
+                Some(crate::testing::CoverageLine::Covered)
+            );
+        }
+        Ok(())
+    }
+
     fn fixture() -> Report {
         let tests = |file: &str, first: &str, second: &str| {
             json!({
@@ -417,6 +591,35 @@ mod tests {
             Framework::Vitest,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn source_targets_are_exact_even_for_similar_suite_names() {
+        let mut syntax =
+            editor_language::Syntax::new(editor_language::Language::TypeScript).unwrap();
+        syntax.update(
+            r#"
+            describe('a', () => {
+                describe('b', () => { test('x [1]+', fn); it('y|z', fn) });
+                describe('b c', () => { test('x [1]+', fn) })
+            });
+            describe('dynamic', () => { it(variable, fn) });
+        "#
+            .into(),
+        );
+        let calls = syntax.test_calls();
+        let file = Path::new("pkg/one.test.ts");
+        let filter = |index| Filter::from_call(file, &calls, index);
+        assert_eq!(
+            filter(1).unwrap().pattern().unwrap(),
+            r"^(?:a b x \[1\]\+|a b y\|z)$"
+        );
+        assert_eq!(
+            filter(2).unwrap().pattern().unwrap(),
+            r"^(?:a b x \[1\]\+)$"
+        );
+        assert_eq!(filter(2).unwrap().file.as_deref(), Some(file));
+        assert!(filter(6).is_none());
     }
 
     #[test]

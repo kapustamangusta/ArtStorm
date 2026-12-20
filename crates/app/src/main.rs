@@ -60,6 +60,7 @@ struct Buffer {
     analysis: Option<Task<()>>,
     highlights: Vec<Highlight>,
     blocks: Vec<BlockRange>,
+    test_calls: Vec<editor_language::TestCall>,
     highlight_version: Option<u64>,
     npm_gutter: Option<(u64, Vec<(usize, String)>)>,
     diagnostics: Vec<lsp::Diagnostic>,

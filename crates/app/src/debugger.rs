@@ -18,6 +18,7 @@ use crate::{
     project::FileTarget,
     run_config::{NodeConfiguration, RunEnvironment},
     runs::{Phase, Process},
+    testing::{DebugTest, Framework},
     ui::{BottomTool, Palette, button},
 };
 use runner::{Action, Event, Frame, Variable};
@@ -27,6 +28,11 @@ pub(crate) fn typescript(path: &Path) -> bool {
         path.extension().and_then(|ext| ext.to_str()),
         Some("ts" | "mts" | "cts" | "tsx")
     )
+}
+
+pub(crate) fn supports_breakpoint(path: &Path) -> bool {
+    // A project test runner may transform JSX even though plain Node cannot launch it.
+    supported(path) || path.extension().is_some_and(|ext| ext == "jsx")
 }
 
 pub(crate) fn supported(path: &Path) -> bool {
@@ -50,9 +56,14 @@ struct Launch {
     cwd: Option<PathBuf>,
     args: Vec<String>,
     env: RunEnvironment,
+    test: Option<(Framework, PathBuf)>,
 }
 
 impl Launch {
+    fn source(&self) -> &Path {
+        self.test.as_ref().map_or(&self.entry, |(_, file)| file)
+    }
+
     fn configured(root: &Path, config: NodeConfiguration) -> Self {
         Self {
             env: config.environment(root),
@@ -60,6 +71,7 @@ impl Launch {
             root: root.to_owned(),
             cwd: Some(root.join(config.cwd)),
             args: config.args,
+            test: None,
         }
     }
 }
@@ -203,7 +215,7 @@ impl Debugger {
 
 impl ArtStorm {
     pub(crate) fn toggle_breakpoint_at(&mut self, line: usize, cx: &mut Context<Self>) {
-        let Some(tab) = self.tab().filter(|tab| supported(&tab.file.path)) else {
+        let Some(tab) = self.tab().filter(|tab| supports_breakpoint(&tab.file.path)) else {
             return;
         };
         let point = Breakpoint {
@@ -291,6 +303,7 @@ impl ArtStorm {
                 cwd: None,
                 args: Vec::new(),
                 env: RunEnvironment::default(),
+                test: None,
             },
             None,
             window,
@@ -310,6 +323,28 @@ impl ArtStorm {
         let Some(root) = &self.root else { return };
         let name = config.name.clone();
         self.launch_debugger(Launch::configured(root, config), Some(name), window, cx);
+    }
+
+    pub(crate) fn debug_test(
+        &mut self,
+        root: PathBuf,
+        test: DebugTest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.bottom_tool != Some(BottomTool::Debugger) {
+            self.toggle_bottom_tool(BottomTool::Debugger, window, cx);
+        }
+        let title = format!("{} · {}", test.framework.label(), test.name);
+        let launch = Launch {
+            args: test.args(),
+            root: root.clone(),
+            entry: test.entry,
+            cwd: Some(test.package),
+            test: Some((test.framework, test.file)),
+            env: RunEnvironment::default(),
+        };
+        self.new_debugger(Target::Launch(launch), Some(root), title, None, window, cx);
     }
 
     fn launch_debugger(
@@ -382,10 +417,10 @@ impl ArtStorm {
         let root = debug.root.clone();
         let error = match &target {
             Target::Launch(launch) if self.buffers.iter().any(|tab| {
-                (tab.file.path == launch.entry
-                    || cfg!(windows) && tab.file.path.as_os_str().eq_ignore_ascii_case(launch.entry.as_os_str()))
+                (tab.file.path == launch.source()
+                    || cfg!(windows) && tab.file.path.as_os_str().eq_ignore_ascii_case(launch.source().as_os_str()))
                 && (tab.file.dirty() || tab.saving)
-            }) => Some(format!("Сохраните {} перед запуском отладки", crate::project::basename(&launch.entry))),
+            }) => Some(format!("Сохраните {} перед запуском отладки", crate::project::basename(launch.source()))),
             Target::Attach(port) if self.runs.debuggers().any(|other|
                 !std::ptr::eq(other,debug) && other.session.is_some() &&
                     matches!(other.target, Some(Target::Attach(other_port)) if other_port == *port)

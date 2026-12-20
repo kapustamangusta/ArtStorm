@@ -58,6 +58,25 @@ impl Framework {
             }
         }
     }
+
+    pub fn configure_coverage(self, command: &mut Command, output: &Path) {
+        // Vitest cleans its reports directory before running. Always use a
+        // private directory, separate from the test JSON and project output.
+        match self {
+            Self::Vitest => command.args([
+                "--coverage.enabled",
+                "--coverage.reporter=lcovonly",
+                "--coverage.reportOnFailure",
+                "--coverage.reportsDirectory",
+            ]),
+            Self::Jest => command.args([
+                "--coverage",
+                "--coverageReporters=lcovonly",
+                "--coverageDirectory",
+            ]),
+        }
+        .arg(output);
+    }
 }
 
 pub(super) struct Runner {

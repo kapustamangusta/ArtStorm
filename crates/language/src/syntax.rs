@@ -1,3 +1,6 @@
+mod test_calls;
+pub use test_calls::TestCall;
+
 use std::{borrow::Cow, ops::Range};
 
 use anyhow::Result;

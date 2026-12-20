@@ -1,4 +1,7 @@
+mod coverage;
 mod framework;
+mod gutter;
+pub(crate) use gutter::DebugTest;
 mod report;
 mod runner;
 
@@ -16,9 +19,23 @@ use crate::{
     project::FileTarget,
     ui::{BottomTool, Palette, button},
 };
+pub(crate) use coverage::Line as CoverageLine;
 pub(crate) use framework::Framework;
 use report::{Row, Status};
 use runner::{Finished, Target};
+
+enum Plan {
+    Package { coverage: bool },
+    Selection(Target),
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Details {
+    #[default]
+    Result,
+    Log,
+    Coverage,
+}
 
 #[derive(Default)]
 pub(crate) struct TestPanel {
@@ -31,7 +48,8 @@ pub(crate) struct TestPanel {
     scroll: gpui::UniformListScrollHandle,
     selected: Option<usize>,
     failed_only: bool,
-    show_log: bool,
+    details: Details,
+    hide_coverage: bool,
 }
 
 impl Drop for TestPanel {
@@ -41,6 +59,28 @@ impl Drop for TestPanel {
 }
 
 impl TestPanel {
+    fn coverage(&self) -> Option<&coverage::Coverage> {
+        self.result.as_ref()?.coverage.as_ref()?.as_ref().ok()
+    }
+
+    pub(crate) fn coverage_for(
+        &self,
+        file: &editor_workspace::OpenFile,
+    ) -> Option<&coverage::Source> {
+        if self.hide_coverage {
+            return None;
+        }
+        self.coverage()?.source(file)
+    }
+
+    pub(crate) fn has_coverage(&self) -> bool {
+        self.coverage().is_some()
+    }
+
+    pub(crate) fn toggle_coverage(&mut self) {
+        self.hide_coverage = !self.hide_coverage;
+    }
+
     fn choose_framework(&mut self, choice: Option<Framework>) {
         if self.running.is_some() || self.preferred == choice {
             return;
@@ -192,6 +232,9 @@ impl TestPanel {
         if counts.pending > 0 {
             summary.push_str(&format!(" · Не завершено {}", counts.pending));
         }
+        if !report.success && counts.failed == 0 && report.collection_errors == 0 {
+            summary = format!("Ошибка запуска · См. вывод · {summary}");
+        }
         summary
     }
 }
@@ -206,10 +249,30 @@ impl ArtStorm {
         if framework.is_some() {
             self.tests.choose_framework(framework);
         }
-        self.start_tests(None, window, cx);
+        self.start_tests(
+            Plan::Package { coverage: false },
+            self.tests.requested_for(false),
+            window,
+            cx,
+        );
     }
 
-    fn start_tests(&mut self, target: Option<Target>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn run_coverage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_tests(
+            Plan::Package { coverage: true },
+            self.tests.requested_for(false),
+            window,
+            cx,
+        );
+    }
+
+    fn start_tests(
+        &mut self,
+        plan: Plan,
+        requested: Option<Framework>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(root) = self.root.clone() else {
             return;
         };
@@ -231,8 +294,6 @@ impl ArtStorm {
                 },
                 |path| path.to_owned(),
             );
-        // Keep retries tied to the package and runner of the displayed report.
-        let requested = self.tests.requested_for(target.is_some());
         let cancelled = Arc::new(AtomicBool::new(false));
         let selection = self
             .tests
@@ -242,13 +303,17 @@ impl ArtStorm {
             .map(|row| (row.file.clone(), row.name.clone()));
         self.tests.running = Some(cancelled.clone());
         self.tests.progress = None;
-        self.tests.show_log = false;
+        self.tests.details = Details::Result;
         let stop = cancelled.clone();
         let executor = cx.background_executor().clone();
         let (progress, updates) = async_channel::unbounded();
         let work = executor.clone().spawn(async move {
-            let target = target
-                .unwrap_or_else(|| Target::all(crate::project::node_package(&root, &directory)));
+            let target = match plan {
+                Plan::Package { coverage } => {
+                    Target::all(crate::project::node_package(&root, &directory), coverage)
+                }
+                Plan::Selection(target) => target,
+            };
             let outcome =
                 runner::execute(&root, &target, requested, &stop, executor, progress).await;
             (target.package, outcome)
@@ -279,7 +344,13 @@ impl ArtStorm {
                 }
                 panel.running = None;
                 panel.progress = None;
-                panel.show_log = outcome.report.is_none() || outcome.error.is_some();
+                panel.details = if outcome.report.is_none() || outcome.error.is_some() {
+                    Details::Log
+                } else if outcome.coverage.is_some() {
+                    Details::Coverage
+                } else {
+                    Details::Result
+                };
                 if outcome.report.is_none() {
                     // A stopped or incomplete retry must leave the previous
                     // tree and its original package available for another try.
@@ -290,12 +361,14 @@ impl ArtStorm {
                     {
                         outcome.framework = previous.framework;
                         outcome.report = previous.report;
+                        outcome.coverage = previous.coverage;
                     }
                     panel.result = Some(outcome);
                     cx.notify();
                     return;
                 }
                 panel.package = Some(package);
+                panel.hide_coverage = false;
                 panel.result = Some(outcome);
                 panel.collapsed.clear();
                 panel.scroll = Default::default();
@@ -326,7 +399,12 @@ impl ArtStorm {
             && let Some(package) = &panel.package
             && let Some(target) = Target::failed(package.clone(), panel.rows())
         {
-            self.start_tests(Some(target), window, cx);
+            self.start_tests(
+                Plan::Selection(target),
+                self.tests.requested_for(true),
+                window,
+                cx,
+            );
         }
     }
 
@@ -335,7 +413,12 @@ impl ArtStorm {
         if let (Some(package), Some(index)) = (&panel.package, panel.selected)
             && let Some(target) = Target::selected(package.clone(), panel.rows(), index)
         {
-            self.start_tests(Some(target), window, cx);
+            self.start_tests(
+                Plan::Selection(target),
+                self.tests.requested_for(true),
+                window,
+                cx,
+            );
         }
     }
 
@@ -457,7 +540,7 @@ impl ArtStorm {
                         .on_click(move |event, window, cx| {
                             entity.update(cx, |view, cx| {
                                 view.tests.selected = Some(index);
-                                view.tests.show_log = false;
+                                view.tests.details = Details::Result;
                                 if event.click_count() == 2 {
                                     if group && row_is_suite {
                                         view.tests.toggle_group(index);
@@ -516,6 +599,15 @@ impl ArtStorm {
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.command(Command::RunTests, window, cx)
                     }))
+            })
+            .when(!running, |bar| {
+                bar.child(
+                    button("tests-coverage", "С покрытием", "", theme)
+                        .aria_label("Запустить тесты пакета с покрытием")
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.command(Command::RunTestsWithCoverage, window, cx)
+                        })),
+                )
             })
             .when(panel.can_rerun_failed(), |bar| {
                 bar.child(
@@ -648,7 +740,7 @@ impl ArtStorm {
             .result
             .as_ref()
             .map_or("", |finished| finished.log.as_str());
-        let (text, color) = if panel.show_log {
+        let (text, color) = if panel.details == Details::Log {
             (
                 if output.trim().is_empty() {
                     "Нет вывода тестов."
@@ -689,22 +781,50 @@ impl ArtStorm {
                         .flex_none()
                         .child(
                             button("tests-details-tab", "Результат", "", theme)
-                                .when(!panel.show_log, |button| button.bg(theme.selection))
+                                .when(panel.details == Details::Result, |button| {
+                                    button.bg(theme.selection)
+                                })
                                 .on_click(cx.listener(|view, _, _, cx| {
-                                    view.tests.show_log = false;
+                                    view.tests.details = Details::Result;
                                     cx.notify();
                                 })),
                         )
                         .child(
                             button("tests-output-tab", "Вывод", "", theme)
-                                .when(panel.show_log, |button| button.bg(theme.selection))
+                                .when(panel.details == Details::Log, |button| {
+                                    button.bg(theme.selection)
+                                })
                                 .on_click(cx.listener(|view, _, _, cx| {
-                                    view.tests.show_log = true;
+                                    view.tests.details = Details::Log;
                                     cx.notify();
                                 })),
                         )
                         .when_some(
-                            selected.and_then(|row| row.location.as_ref()),
+                            panel
+                                .result
+                                .as_ref()
+                                .and_then(|result| result.coverage.as_ref()),
+                            |header, coverage| {
+                                let label = match coverage {
+                                    Ok(data) => format!("Покрытие {}", data.label()),
+                                    Err(_) => "Покрытие".to_owned(),
+                                };
+                                header.child(
+                                    button("tests-coverage-tab", &label, "", theme)
+                                        .when(panel.details == Details::Coverage, |b| {
+                                            b.bg(theme.selection)
+                                        })
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.tests.details = Details::Coverage;
+                                            cx.notify();
+                                        })),
+                                )
+                            },
+                        )
+                        .when_some(
+                            selected
+                                .filter(|_| panel.details == Details::Result)
+                                .and_then(|row| row.location.as_ref()),
                             |header, source| {
                                 let label = format!(
                                     "{}:{}:{}",
@@ -724,39 +844,49 @@ impl ArtStorm {
                         ),
                 )
             })
-            .child(
-                div()
-                    .id("tests-details")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_2()
-                    .text_color(color)
-                    .when_some(
-                        panel
-                            .result
-                            .as_ref()
-                            .and_then(|finished| finished.error.as_ref()),
-                        |details, error| {
-                            details.child(div().mb_1().text_color(theme.error).child(error.clone()))
-                        },
-                    )
-                    .when_some(selected.filter(|_| !panel.show_log), |details, row| {
-                        let label = if let Some(name) = &row.name {
-                            name.clone()
-                        } else {
-                            format!("{} · Тестов {}", row.title, row.tests)
-                        };
-                        details.child(
-                            div()
-                                .mb_1()
-                                .text_color(theme.text)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(label),
+            .map(|pane| {
+                if panel.details == Details::Coverage {
+                    return pane.child(self.coverage_details(theme, cx));
+                }
+                pane.child(
+                    div()
+                        .id("tests-details")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p_2()
+                        .text_color(color)
+                        .when_some(
+                            panel
+                                .result
+                                .as_ref()
+                                .and_then(|finished| finished.error.as_ref()),
+                            |details, error| {
+                                details.child(
+                                    div().mb_1().text_color(theme.error).child(error.clone()),
+                                )
+                            },
                         )
-                    })
-                    .child(div().child(text.to_owned())),
-            )
+                        .when_some(
+                            selected.filter(|_| panel.details == Details::Result),
+                            |details, row| {
+                                let label = if let Some(name) = &row.name {
+                                    name.clone()
+                                } else {
+                                    format!("{} · Тестов {}", row.title, row.tests)
+                                };
+                                details.child(
+                                    div()
+                                        .mb_1()
+                                        .text_color(theme.text)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(label),
+                                )
+                            },
+                        )
+                        .child(div().child(text.to_owned())),
+                )
+            })
     }
 }
 

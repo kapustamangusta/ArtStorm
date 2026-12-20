@@ -4,6 +4,7 @@ pub mod search;
 use std::{
     borrow::Cow,
     fs,
+    hash::{DefaultHasher, Hasher},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -32,7 +33,16 @@ pub struct OpenFile {
     pub document: Document,
     format: FileFormat,
     disk: Arc<[u8]>,
+    disk_fingerprint: u64,
     saved_revision: u64,
+}
+
+// Compute on the I/O worker. Rendering can compare a report with the saved
+// bytes in constant time, including after closing and reopening a file.
+pub fn content_fingerprint(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
 }
 
 #[derive(Clone, Copy)]
@@ -63,6 +73,7 @@ impl OpenFile {
             path,
             document: Document::new(&normalize(text)),
             format: FileFormat { ending, bom },
+            disk_fingerprint: content_fingerprint(&bytes),
             disk: bytes,
             saved_revision: 0,
         })
@@ -70,6 +81,10 @@ impl OpenFile {
 
     pub fn dirty(&self) -> bool {
         self.document.revision() != self.saved_revision || self.document.marked_range().is_some()
+    }
+
+    pub fn matches_disk_snapshot(&self, fingerprint: u64) -> bool {
+        !self.dirty() && self.disk_fingerprint == fingerprint
     }
 
     pub fn recovery_snapshot(&self) -> Option<(Arc<[u8]>, Snapshot)> {
@@ -108,6 +123,7 @@ impl OpenFile {
 
     pub fn mark_saved(&mut self, saved: SavedFile) {
         self.saved_revision = saved.revision;
+        self.disk_fingerprint = saved.fingerprint;
         self.disk = saved.bytes;
     }
 }
@@ -125,6 +141,7 @@ pub struct SaveJob {
 
 pub struct SavedFile {
     revision: u64,
+    fingerprint: u64,
     bytes: Arc<[u8]>,
 }
 
@@ -183,6 +200,7 @@ impl SaveJob {
         staged.persist(&self.path).context("Замена файла")?;
         Ok(SaveOutcome::Saved(SavedFile {
             revision: self.snapshot.revision,
+            fingerprint: content_fingerprint(&bytes),
             bytes: bytes.into(),
         }))
     }

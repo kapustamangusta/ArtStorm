@@ -6,7 +6,7 @@ use std::{
 pub mod lsp;
 mod syntax;
 
-pub use syntax::{BlockRange, Highlight, HighlightKind, Symbol, SymbolKind, Syntax};
+pub use syntax::{BlockRange, Highlight, HighlightKind, Symbol, SymbolKind, Syntax, TestCall};
 
 fn changed_bytes(old: &str, new: &str) -> (Range<usize>, Range<usize>) {
     let mut start = old

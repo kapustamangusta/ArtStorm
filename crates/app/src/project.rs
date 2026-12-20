@@ -461,6 +461,7 @@ impl ArtStorm {
             analysis: None,
             highlights: Vec::new(),
             blocks: Vec::new(),
+            test_calls: Vec::new(),
             highlight_version: None,
             npm_gutter: None,
             diagnostics: Vec::new(),
@@ -1163,7 +1164,7 @@ impl ArtStorm {
                     }
                     let syntax = syntax.as_mut()?;
                     let highlights = syntax.update(snapshot.text());
-                    Some((highlights, syntax.blocks()))
+                    Some((highlights, syntax.blocks(), syntax.test_calls()))
                 })
                 .await;
             let _ = view.update_in(cx, |view, _, cx| {
@@ -1171,10 +1172,11 @@ impl ArtStorm {
                     .buffers
                     .iter_mut()
                     .find(|tab| tab.id == id && tab.file.document.version() == version)
-                    && let Some((highlights, blocks)) = analysis
+                    && let Some((highlights, blocks, calls)) = analysis
                 {
                     tab.highlights = highlights;
                     tab.blocks = blocks;
+                    tab.test_calls = calls;
                     tab.highlight_version = Some(version);
                     for pane in &mut view.panes {
                         if let Some(editor) =

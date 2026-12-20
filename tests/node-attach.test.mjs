@@ -63,8 +63,33 @@ function fixture(t) {
         }, () => 'Waiting for ' + name + '\n' + client.log + target.log + readFileSync(output, 'utf8').slice(-2000));
         return { client, event };
     }
-    return { entry, run, attach, send };
+    return { entry, run, attach, send, output };
 }
+
+test('Vitest launcher binds breakpoints in its fork even with empty execArgv', async (t) => {
+    const { entry, run, send, output } = fixture(t);
+    writeFileSync(entry, [
+        'const value = 42;',
+        'console.log(value);',
+        'if (process.env.NODE_OPTIONS.includes("debug.mjs")) process.exitCode = 1;',
+    ].join('\n'));
+    writeFileSync(output, '');
+    send({ action: 'breakpoints', points: [{ path: entry, line: 2 }] });
+    const runner = run(['--import', './debug.mjs', '-e', `
+        require('node:child_process').fork('./server.cjs', [], {
+            execArgv: [], env: { ...process.env, VITEST: 'true' },
+        }).on('exit', code => { process.exitCode = code ?? 1; });
+    `], { ARTSTORM_DEBUG_VITEST: 'runner', ARTSTORM_DEBUG_MAPPED: '1' });
+    const events = () => readFileSync(output, 'utf8').split('\n').slice(0, -1).map(JSON.parse);
+    const paused = await until(() => events().find(row => row.event === 'paused'), () => runner.log);
+    assert.equal(paused.frames[0].path, entry);
+    assert.equal(paused.frames[0].line, 2);
+    assert.equal(events().filter(row => row.event === 'ready').length, 1);
+    send({ action: 'continue' });
+    await until(() => runner.exitCode !== null, () => runner.log);
+    assert.equal(runner.exitCode, 0, runner.log);
+    assert.match(runner.log, /42/);
+});
 
 test('attach to running Node, inspect, step, detach while paused and reconnect', async (t) => {
     const { entry, run, attach, send } = fixture(t);

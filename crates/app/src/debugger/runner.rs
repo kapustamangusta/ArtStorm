@@ -134,9 +134,20 @@ fn launch_command(launch: &Launch, node: &std::ffi::OsStr, preload: &Path) -> Re
         .arg(lsp::file_uri(preload).context("Неверный путь к модулю отладки")?)
         .envs(launch.env.resolve()?)
         .env_remove("ARTSTORM_DEBUG_ATTACH")
-        .env("ARTSTORM_DEBUG_MAPPED", if mapped { "1" } else { "0" })
+        .env_remove("ARTSTORM_DEBUG_VITEST")
+        .env(
+            "ARTSTORM_DEBUG_MAPPED",
+            if mapped || launch.test.is_some() {
+                "1"
+            } else {
+                "0"
+            },
+        )
         .env_remove("ARTSTORM_DEBUG_GATE")
         .current_dir(cwd);
+    if matches!(launch.test, Some((super::Framework::Vitest, _))) {
+        child.env("ARTSTORM_DEBUG_VITEST", "runner");
+    }
     if mapped {
         child.arg("--import");
         if cwd == package {

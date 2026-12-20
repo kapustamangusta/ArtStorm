@@ -66,6 +66,7 @@ pub(crate) struct EditorLayout {
     bounds: Bounds<Pixels>,
     text_left: Pixels,
     fold_left: Pixels,
+    run_left: Pixels,
     x: f32,
     y: f32,
     row_height: Pixels,
@@ -86,8 +87,9 @@ struct Row {
     shaped: ShapedLine,
     number: Option<ShapedLine>,
     fold: Option<FoldControl>,
-    npm: Option<NpmControl>,
+    run_button: Option<RunControl>,
     breakpoint: Option<bool>,
+    coverage: Option<crate::testing::CoverageLine>,
     selections: Vec<(Pixels, Pixels)>,
     carets: Vec<Pixels>,
     matches: Vec<(Pixels, Pixels, bool)>,
@@ -100,8 +102,14 @@ struct FoldControl {
     ellipsis: Option<ShapedLine>,
 }
 
-struct NpmControl {
-    names: Vec<String>,
+#[derive(Clone)]
+enum RunAction {
+    Npm(Vec<String>),
+    Tests(Range<usize>),
+}
+
+struct RunControl {
+    action: RunAction,
     icon: ShapedLine,
 }
 
@@ -190,19 +198,19 @@ impl EditorLayout {
         .then_some(fold.block)
     }
 
-    fn npm_button_bounds(&self, row: &Row) -> Bounds<Pixels> {
+    fn run_button_bounds(&self, row: &Row) -> Bounds<Pixels> {
         Bounds::new(
-            point(self.fold_left, self.origin(row).y),
+            point(self.run_left, self.origin(row).y),
             size(self.text_left - self.fold_left - px(3.), self.row_height),
         )
     }
 
-    fn npm_at(&self, point: Point<Pixels>) -> Option<(u64, u64, Vec<String>)> {
+    fn run_at(&self, point: Point<Pixels>) -> Option<(u64, u64, RunAction)> {
         let row = self.row_at(point)?;
-        let button = row.npm.as_ref()?;
-        self.npm_button_bounds(row)
+        let button = row.run_button.as_ref()?;
+        self.run_button_bounds(row)
             .contains(&point)
-            .then(|| (self.tab_id.unwrap(), self.version, button.names.clone()))
+            .then(|| (self.tab_id.unwrap(), self.version, button.action.clone()))
     }
 }
 
@@ -279,6 +287,8 @@ pub(crate) enum Command {
     Diagnostics,
     Tests,
     RunTests,
+    RunTestsWithCoverage,
+    ToggleCoverage,
     RunVitest,
     RunJest,
     RerunFailedTests,
@@ -305,6 +315,7 @@ enum CommandScope {
     Project,
     Split,
     FailedTests,
+    Coverage,
     RunningNpm,
     PreviousNpm,
     HasRuns,
@@ -323,6 +334,7 @@ struct CommandContext {
     project: bool,
     split: bool,
     failed_tests: bool,
+    coverage: bool,
     running_npm: bool,
     previous_npm: bool,
     has_runs: bool,
@@ -351,6 +363,7 @@ impl PaletteCommand {
             CommandScope::Project => context.project,
             CommandScope::Split => context.split,
             CommandScope::FailedTests => context.failed_tests,
+            CommandScope::Coverage => context.coverage,
             CommandScope::RunningNpm => context.running_npm,
             CommandScope::PreviousNpm => context.previous_npm,
             CommandScope::HasRuns => context.has_runs,
@@ -473,6 +486,8 @@ commands! {
     Diagnostics => ["ctrl-shift-m"] in "ArtStorm" => Command::Diagnostics; "Диагностика текущего файла", File,
     Tests => [] in "ArtStorm" => Command::Tests; "Переключить панель тестов", Project,
     RunTests => [] in "ArtStorm" => Command::RunTests; "Запустить тесты пакета", Project,
+    RunTestsWithCoverage => [] in "ArtStorm" => Command::RunTestsWithCoverage; "Запустить тесты пакета с покрытием", Project,
+    ToggleCoverage => [] in "ArtStorm" => Command::ToggleCoverage; "Переключить подсветку покрытия строк", Coverage,
     RunVitest => [] in "ArtStorm" => Command::RunVitest; "Запустить Vitest", Project,
     RunJest => [] in "ArtStorm" => Command::RunJest; "Запустить Jest", Project,
     RerunFailedTests => [] in "ArtStorm" => Command::RerunFailedTests; "Повторить все упавшие тесты", FailedTests,
@@ -554,6 +569,7 @@ impl ArtStorm {
             project: self.root.is_some(),
             split: self.panes.len() > 1,
             failed_tests: self.tests.can_rerun_failed(),
+            coverage: self.tests.has_coverage(),
             running_npm: false,
             previous_npm: self.runs.npm.is_some(),
             has_runs: self.runs.selected().is_some(),
@@ -937,6 +953,11 @@ impl ArtStorm {
             }
             Command::Tests => {}
             Command::RunTests => self.run_tests(None, window, cx),
+            Command::RunTestsWithCoverage => self.run_coverage(window, cx),
+            Command::ToggleCoverage => {
+                self.tests.toggle_coverage();
+                cx.notify();
+            }
             Command::RunVitest => {
                 self.run_tests(Some(crate::testing::Framework::Vitest), window, cx)
             }
@@ -1230,8 +1251,8 @@ impl ArtStorm {
         let fold = self
             .layout_for(surface)
             .and_then(|layout| layout.fold_at(event.position));
-        let npm = (!context_click)
-            .then(|| self.layout_for(surface)?.npm_at(event.position))
+        let action = (!context_click)
+            .then(|| self.layout_for(surface)?.run_at(event.position))
             .flatten();
         let breakpoint = (!context_click)
             .then(|| self.layout_for(surface)?.breakpoint_at(event.position))
@@ -1290,7 +1311,12 @@ impl ArtStorm {
             self.toggle_fold(block, false, cx);
             return;
         }
-        if let Some((id, version, names)) = npm {
+        if let Some((id, version, RunAction::Tests(indices))) = action {
+            self.dragging = false;
+            self.open_test_menu(id, version, indices, event.position, cx);
+            return;
+        }
+        if let Some((id, version, RunAction::Npm(names))) = action {
             self.dragging = false;
             if let [name] = names.as_slice() {
                 self.run_npm_from_manifest(id, version, name.clone(), window, cx);
@@ -1424,26 +1450,26 @@ impl ArtStorm {
                 let layout = view.update(cx, |view, _| {
                     view.prepare_layout(surface, bounds, window, theme)
                 });
-                let npm_buttons = layout
+                let run_buttons = layout
                     .as_ref()
                     .map(|layout| {
                         layout
                             .rows
                             .iter()
-                            .filter(|row| row.npm.is_some())
+                            .filter(|row| row.run_button.is_some())
                             .map(|row| {
                                 window.insert_hitbox(
-                                    layout.npm_button_bounds(row),
+                                    layout.run_button_bounds(row),
                                     HitboxBehavior::Normal,
                                 )
                             })
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                (layout, npm_buttons)
+                (layout, run_buttons)
             },
-            move |bounds, (layout, npm_buttons), window, cx| {
-                for button in &npm_buttons {
+            move |bounds, (layout, run_buttons), window, cx| {
+                for button in &run_buttons {
                     window.set_cursor_style(CursorStyle::PointingHand, button);
                 }
                 if input_active {
@@ -1547,14 +1573,24 @@ impl ArtStorm {
             None
         };
         let buffer = selected.and_then(|id| self.buffers.iter().find(|tab| tab.id == id));
+        let coverage = buffer.and_then(|tab| self.tests.coverage_for(&tab.file));
         let debug_path = buffer
             .map(|tab| tab.file.path.as_path())
-            .filter(|path| crate::debugger::supported(path));
+            .filter(|path| crate::debugger::supports_breakpoint(path));
         let encoding =
             buffer.map_or_else(lsp::Encoding::default, |tab| self.language_encoding(tab));
         let tab_width = buffer
             .map_or_else(ProjectSettings::default, |tab| self.settings_for(tab))
             .tab_width;
+        let test_calls = buffer
+            .filter(|tab| tab.highlight_version == Some(tab.file.document.version()))
+            .filter(|tab| {
+                self.root
+                    .as_ref()
+                    .is_some_and(|root| tab.file.path.starts_with(root))
+            })
+            .map(|tab| tab.test_calls.as_slice())
+            .unwrap_or_default();
         let npm_scripts = buffer
             .and_then(|tab| {
                 let (version, scripts) = tab.npm_gutter.as_ref()?;
@@ -1625,11 +1661,18 @@ impl ArtStorm {
         let caret_line = document.line_at(primary.head);
         let visible = VisibleRows::new(&collapsed);
         let row_count = visible.count(document.line_count());
+        // Keep the text column stable while a new version is being parsed.
+        let test_width = if buffer.is_none_or(|tab| tab.test_calls.is_empty()) {
+            px(0.)
+        } else {
+            px(font_size + 6.)
+        };
         let gutter = if single_line {
             px(12.0)
         } else {
             let digits = document.line_count().to_string().len().max(3);
             px(digits as f32 * font_size * 0.65 + font_size + 22.0)
+                + test_width
                 + if debug_path.is_some() {
                     px(17.)
                 } else {
@@ -1666,6 +1709,7 @@ impl ArtStorm {
             bounds,
             text_left: bounds.left() + gutter,
             fold_left: bounds.left() + gutter - px(font_size + 6.0),
+            run_left: bounds.left() + gutter - px(font_size + 6.0) - test_width,
             x: viewport.x,
             y: viewport.y,
             row_height,
@@ -1758,11 +1802,20 @@ impl ArtStorm {
             let npm_end = npm_start
                 + npm_scripts[npm_start..]
                     .partition_point(|(offset, _)| *offset < start + text.len());
-            let npm = (npm_end > npm_start).then(|| {
+            let test_start = test_calls.partition_point(|call| call.bytes.start < start);
+            let test_end = test_calls.partition_point(|call| call.bytes.start < start + text.len());
+            let action = if test_start < test_end {
+                Some(RunAction::Tests(test_start..test_end))
+            } else if npm_start < npm_end {
                 let names = npm_scripts[npm_start..npm_end]
                     .iter()
                     .map(|(_, name)| name.clone())
                     .collect();
+                Some(RunAction::Npm(names))
+            } else {
+                None
+            };
+            let run_button = action.map(|action| {
                 let label = "▶";
                 let icon = window.text_system().shape_line(
                     label.into(),
@@ -1770,7 +1823,7 @@ impl ArtStorm {
                     &[run(label.len(), &font, theme.accent)],
                     None,
                 );
-                NpmControl { names, icon }
+                RunControl { action, icon }
             });
             npm_start = npm_end;
             let mut row = Row {
@@ -1782,7 +1835,8 @@ impl ArtStorm {
                 shaped,
                 number,
                 fold,
-                npm,
+                run_button,
+                coverage: coverage.and_then(|source| source.line(line + 1)),
                 breakpoint: debug_path.and_then(|path| {
                     self.breakpoints
                         .marker(path, line + 1, self.runs.debugger())
@@ -2088,6 +2142,19 @@ mod tests {
                 && entry.shortcut(&Keymap::default()) == "Ctrl+Shift+F"
         }));
         assert_eq!(palette_commands(&project, "поиск файле").count(), 0);
+        assert!(
+            palette_commands(&project, "с покрытием")
+                .any(|entry| entry.command == Command::RunTestsWithCoverage)
+        );
+        assert_eq!(palette_commands(&project, "подсветку покрытия").count(), 0);
+        let covered = CommandContext {
+            coverage: true,
+            ..project
+        };
+        assert!(
+            palette_commands(&covered, "подсветку покрытия")
+                .any(|entry| entry.command == Command::ToggleCoverage)
+        );
     }
 
     #[test]
@@ -2261,6 +2328,22 @@ fn paint_layout(
 ) {
     for row in &layout.rows {
         let origin = layout.origin(row);
+        if let Some(state) = row.coverage {
+            // Reserve no extra space and keep the breakpoint hit area clear.
+            let segments = match state {
+                crate::testing::CoverageLine::Covered => 1,
+                crate::testing::CoverageLine::Partial => 2,
+                crate::testing::CoverageLine::Missed => 3,
+            };
+            let step = layout.row_height / segments as f32;
+            for index in 0..segments {
+                let marker = Bounds::new(
+                    point(layout.bounds.left(), origin.y + step * index as f32),
+                    size(px(3.), if segments == 1 { step } else { step - px(2.) }),
+                );
+                window.paint_quad(fill(marker, state.color(theme)));
+            }
+        }
         if let Some(verified) = row.breakpoint {
             let dot = Bounds::new(
                 point(
@@ -2276,7 +2359,7 @@ fn paint_layout(
             }
         }
         if let Some(number) = &row.number {
-            let at = point(layout.fold_left - px(4.) - number.width, origin.y);
+            let at = point(layout.run_left - px(4.) - number.width, origin.y);
             let _ = number.paint(at, layout.row_height, TextAlign::Left, None, window, cx);
         }
         if let Some(fold) = &row.fold {
@@ -2285,9 +2368,9 @@ fn paint_layout(
                 .arrow
                 .paint(at, layout.row_height, TextAlign::Left, None, window, cx);
         }
-        if let Some(npm) = &row.npm {
-            let at = point(layout.fold_left, origin.y);
-            let _ = npm
+        if let Some(button) = &row.run_button {
+            let at = point(layout.run_left, origin.y);
+            let _ = button
                 .icon
                 .paint(at, layout.row_height, TextAlign::Left, None, window, cx);
         }
@@ -2304,19 +2387,24 @@ fn paint_layout(
         for row in &layout.rows {
             let origin = layout.origin(row);
             let paused = Some(row.line + 1) == layout.paused_line;
+            let line_bounds = Bounds::new(
+                point(left, origin.y),
+                size(clip.size.width, layout.row_height),
+            );
             if paused || (row.line == layout.primary_line && layout.tab_id.is_some()) {
-                let bounds = Bounds::new(
-                    point(left, origin.y),
-                    size(clip.size.width, layout.row_height),
-                );
                 window.paint_quad(fill(
-                    bounds,
+                    line_bounds,
                     if paused {
                         theme.find_match
                     } else {
                         theme.current_line
                     },
                 ));
+            }
+            if !paused && let Some(state) = row.coverage {
+                let mut tint = state.color(theme);
+                tint.a = 0.09;
+                window.paint_quad(fill(line_bounds, tint));
             }
             for &(a, b) in &row.selections {
                 let bounds = Bounds::new(

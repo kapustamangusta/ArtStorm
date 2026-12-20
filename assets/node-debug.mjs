@@ -20,6 +20,15 @@ if (isMainThread) {
             console.error(error.message);
             process.exit(1);
         }
+    } else if (process.env.ARTSTORM_DEBUG_VITEST === 'runner') {
+        // Vitest rebuilds execArgv for its forks. Pass the preload through
+        // NODE_OPTIONS so the Inspector runs in the process executing the file.
+        process.env.ARTSTORM_DEBUG_VITEST = 'fork';
+        process.env.NODE_OPTIONS = ((process.env.NODE_OPTIONS || '') + ' --import=' + import.meta.url).trim();
+    } else if (process.env.ARTSTORM_DEBUG_VITEST === 'fork') {
+        process.env.NODE_OPTIONS = process.env.NODE_OPTIONS.replace('--import=' + import.meta.url, '').trim();
+        delete process.env.ARTSTORM_DEBUG_VITEST;
+        if (process.env.VITEST && process.send) await startWorker();
     } else {
         await startWorker();
     }

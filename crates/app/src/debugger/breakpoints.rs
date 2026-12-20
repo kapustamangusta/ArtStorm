@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 use gpui::{Context, Task};
 
-use super::{Breakpoint, Debugger, supported};
+use super::{Breakpoint, Debugger, supports_breakpoint};
 use crate::{ArtStorm, settings::state_dir};
 
 const FILE: &str = "breakpoints.json";
@@ -112,7 +112,7 @@ fn read(dir: &Path) -> Result<BTreeSet<Breakpoint>> {
         ensure!(
             point.path.is_absolute()
                 && !point.path.components().any(|c| c == Component::ParentDir)
-                && supported(&point.path)
+                && supports_breakpoint(&point.path)
                 && (1..=i32::MAX as usize).contains(&point.line),
             "Недопустимая точка останова в {}",
             path.display()
