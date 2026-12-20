@@ -1,3 +1,7 @@
+mod hunks;
+pub mod revisions;
+pub use hunks::{Hunk, update_hunk};
+
 use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
@@ -98,6 +102,18 @@ pub fn status(root: &Path) -> Result<Status> {
     Ok(status)
 }
 
+fn git_path(bytes: &[u8]) -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    Ok(PathBuf::from(
+        std::str::from_utf8(bytes).context("Путь Git не в UTF-8")?,
+    ))
+}
+
 fn parse_status(bytes: &[u8], prefix: &[u8]) -> Result<Status> {
     let mut result = Status::default();
     let mut deletions = HashMap::<PathBuf, usize>::new();
@@ -138,13 +154,7 @@ fn parse_status(bytes: &[u8], prefix: &[u8]) -> Result<Status> {
             result.outside |= count == 9 && fields[1][0] != b'.';
             continue;
         };
-        #[cfg(unix)]
-        let path = {
-            use std::os::unix::ffi::OsStrExt;
-            PathBuf::from(std::ffi::OsStr::from_bytes(path))
-        };
-        #[cfg(not(unix))]
-        let path = PathBuf::from(std::str::from_utf8(path).context("Путь Git не в UTF-8")?);
+        let path = git_path(path)?;
         // A staged deletion followed by recreating the file produces two
         // records, a tracked deletion and an untracked file at the same path.
         if status == "D " {
@@ -175,6 +185,7 @@ fn parse_status(bytes: &[u8], prefix: &[u8]) -> Result<Status> {
 #[derive(Default)]
 pub struct Diff {
     pub sections: Vec<(&'static str, String)>,
+    pub hunks: Vec<Hunk>,
     pub truncated: bool,
     pub fingerprint: u64,
 }
@@ -193,7 +204,10 @@ pub fn diff(root: &Path, change: &Change) -> Result<Diff> {
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
-                "--relative",
+                "--no-relative",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--unified=3",
                 "--full-index",
                 "--no-renames",
             ]);
@@ -202,7 +216,12 @@ pub fn diff(root: &Path, change: &Change) -> Result<Diff> {
             }
             let output = git.arg("--").arg(&change.path).output()?;
             check(&output, false)?;
-            diff.push(label, &output.stdout);
+            let action = if staged {
+                IndexAction::Unstage
+            } else {
+                IndexAction::Stage
+            };
+            diff.push_working(label, &output.stdout, change, action);
         }
     }
     if change.status.ends_with('?') {
@@ -220,7 +239,10 @@ pub fn diff(root: &Path, change: &Change) -> Result<Diff> {
             .arg(Path::new(".").join(&change.path))
             .output()?;
         check(&output, true)?;
-        diff.push("Новый файл", &output.stdout);
+        diff.push_working("Новый файл", &output.stdout, change, IndexAction::Stage);
+    }
+    if diff.truncated {
+        diff.hunks.clear();
     }
     Ok(diff)
 }
@@ -251,7 +273,7 @@ impl Diff {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndexAction {
     Stage,
     Unstage,
@@ -367,6 +389,169 @@ mod tests {
     fn apply(root: &Path, action: IndexAction) -> Result<()> {
         let change = &status(root)?.changes[0];
         update_index(root, change, diff(root, change)?.fingerprint, action)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stages_and_reverses_independent_hunks_in_nested_project() -> Result<()> {
+        let dir = repository()?;
+        let root = &dir.path().join("вложенная папка");
+        std::fs::create_dir(root)?;
+        let file = root.join("тест [a].txt");
+        let text = |first: &str, last: &str| {
+            format!("{first}\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n{last}")
+        };
+        std::fs::write(&file, text("old", "end"))?;
+        apply(root, IndexAction::Stage)?;
+        commit(root, &status(root)?, "base")?;
+        std::fs::write(&file, text("new", "tail"))?;
+        let change = &status(root)?.changes[0];
+        let before = diff(root, change)?;
+        assert_eq!(before.hunks.len(), 2);
+        std::fs::write(&file, text("new", "different"))?;
+        assert!(update_hunk(root, change, before.fingerprint, 0, IndexAction::Stage).is_err());
+        assert_eq!(status(root)?.staged_count, 0);
+        std::fs::write(&file, text("new", "tail"))?;
+        apply(root, IndexAction::Stage)?;
+        let staged = &status(root)?.changes[0];
+        let preview = diff(root, staged)?;
+        update_hunk(root, staged, preview.fingerprint, 1, IndexAction::Unstage)?;
+        let mixed = &status(root)?.changes[0];
+        let preview = diff(root, mixed)?;
+        assert_eq!(preview.hunks.len(), 2);
+        assert!(preview.sections[0].1.contains("+new"));
+        assert!(preview.sections[1].1.contains("+tail"));
+        assert!(update_hunk(root, staged, before.fingerprint, 0, IndexAction::Unstage).is_err());
+        commit(root, &status(root)?, "first")?;
+        let last = &status(root)?.changes[0];
+        let preview = diff(root, last)?;
+        update_hunk(root, last, preview.fingerprint, 0, IndexAction::Stage)?;
+        commit(root, &status(root)?, "second")?;
+        assert!(status(root)?.changes.is_empty());
+        assert_eq!(std::fs::read_to_string(&file)?, text("new", "tail"));
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_hunk_uses_index_coordinates_with_repeated_context() -> Result<()> {
+        let dir = repository()?;
+        let root = dir.path();
+        let file = root.join("repeat.txt");
+        let initial = format!("head\n{}", "same\n".repeat(60));
+        std::fs::write(&file, &initial)?;
+        apply(root, IndexAction::Stage)?;
+        commit(root, &status(root)?, "initial")?;
+        let tail = format!("{}marker\n{}", "same\n".repeat(20), "same\n".repeat(40));
+        let inserted = "prefix\n".repeat(10);
+        std::fs::write(&file, format!("{inserted}head\n{tail}"))?;
+        let change = &status(root)?.changes[0];
+        let preview = diff(root, change)?;
+        assert_eq!(preview.hunks.len(), 2);
+        update_hunk(root, change, preview.fingerprint, 1, IndexAction::Stage)?;
+        let staged = command(root).args(["show", ":repeat.txt"]).output()?;
+        assert_eq!(
+            String::from_utf8(staged.stdout)?
+                .lines()
+                .position(|line| line == "marker")
+                .unwrap(),
+            21
+        );
+        apply(root, IndexAction::Stage)?;
+        let change = &status(root)?.changes[0];
+        let preview = diff(root, change)?;
+        update_hunk(root, change, preview.fingerprint, 1, IndexAction::Unstage)?;
+        let staged = command(root).args(["show", ":repeat.txt"]).output()?;
+        assert_eq!(staged.stdout, format!("{inserted}{initial}").as_bytes());
+
+        // Commit the marker, then remove it while also inserting the prefix.
+        // Reversing just that deletion must restore it at line 32.
+        std::fs::write(&file, format!("head\n{tail}"))?;
+        apply(root, IndexAction::Stage)?;
+        commit(root, &status(root)?, "marker")?;
+        std::fs::write(&file, format!("{inserted}{initial}"))?;
+        apply(root, IndexAction::Stage)?;
+        let change = &status(root)?.changes[0];
+        let preview = diff(root, change)?;
+        update_hunk(root, change, preview.fingerprint, 1, IndexAction::Unstage)?;
+        let staged = command(root).args(["show", ":repeat.txt"]).output()?;
+        assert_eq!(staged.stdout, format!("{inserted}head\n{tail}").as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn skips_hunk_actions_for_incomplete_or_binary_previews() -> Result<()> {
+        let dir = repository()?;
+        let root = dir.path();
+        let file = root.join("large.txt");
+        std::fs::write(&file, "row\n".repeat(2050))?;
+        let change = &status(root)?.changes[0];
+        let preview = diff(root, change)?;
+        assert!(preview.truncated);
+        assert!(preview.hunks.is_empty());
+        std::fs::write(&file, b"binary\0data")?;
+        assert!(diff(root, change)?.hunks.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn history_and_branch_tips_ignore_dirty_worktree() -> Result<()> {
+        use revisions::{View, compare, list};
+        let dir = repository()?;
+        let root = dir.path();
+        assert!(list(root, View::History, 10)?.is_empty());
+        let nested = root.join("src");
+        std::fs::create_dir(&nested)?;
+        let file = nested.join("имя файла.txt");
+        std::fs::write(&file, "initial\n")?;
+        apply(root, IndexAction::Stage)?;
+        commit(root, &status(root)?, "Начало")?;
+        check(
+            &command(root).args(["branch", "feature/test"]).output()?,
+            false,
+        )?;
+        std::fs::write(&file, "next\n")?;
+        apply(root, IndexAction::Stage)?;
+        commit(root, &status(root)?, "Продолжение\n\nОписание")?;
+        std::fs::write(&file, "dirty\n")?;
+        let history = list(&nested, View::History, 5)?;
+        assert_eq!(history.len(), 2);
+        assert!(history[0].description.contains("Описание"));
+        let first = compare(&nested, None, &history[1])?;
+        assert_eq!(first.files[0].status, "A");
+        assert_eq!(first.files[0].path, Path::new("имя файла.txt"));
+        assert!(
+            first.range.diff(&nested, &first.files[0].path)?.sections[0]
+                .1
+                .contains("+initial")
+        );
+        let branches = list(root, View::Branches, 0)?;
+        let base = branches.iter().find(|r| r.name == "feature/test").unwrap();
+        let delta = compare(&nested, Some(base), &branches[0])?;
+        assert_eq!(delta.files.len(), 1);
+        let patch = delta.range.diff(&nested, &delta.files[0].path)?;
+        assert!(patch.sections[0].1.contains("+next"));
+        assert!(!patch.sections[0].1.contains("dirty"));
+        assert!(patch.hunks.is_empty());
+        let reverse = compare(&nested, Some(&branches[0]), base)?;
+        assert!(
+            reverse
+                .range
+                .diff(&nested, &reverse.files[0].path)?
+                .sections[0]
+                .1
+                .contains("-next")
+        );
+        assert_eq!(std::fs::read_to_string(file)?, "dirty\n");
+        check(
+            &command(root)
+                .args(["commit", "--allow-empty", "-qm", "Empty"])
+                .output()?,
+            false,
+        )?;
+        let latest = list(root, View::History, 1)?;
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[0].name, "Empty");
+        assert!(compare(root, None, &latest[0])?.files.is_empty());
         Ok(())
     }
 

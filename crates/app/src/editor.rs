@@ -266,6 +266,11 @@ pub(crate) enum Command {
     Project,
     Git,
     OpenCommit,
+    GitHistory,
+    GitBranches,
+    GitChanges,
+    MoveHunk(isize),
+    ApplyHunk,
     Stage,
     Unstage,
     Commit,
@@ -312,6 +317,7 @@ pub(crate) enum Command {
 #[derive(Clone, Copy)]
 enum CommandScope {
     Global,
+    Hunks,
     Stage,
     Unstage,
     Commit,
@@ -335,6 +341,7 @@ enum CommandScope {
 
 #[derive(Default)]
 struct CommandContext {
+    hunks: bool,
     stage: bool,
     unstage: bool,
     commit: bool,
@@ -366,6 +373,7 @@ impl PaletteCommand {
     fn is_available(&self, context: &CommandContext) -> bool {
         match self.scope {
             CommandScope::Global => true,
+            CommandScope::Hunks => context.hunks,
             CommandScope::Stage => context.stage,
             CommandScope::Unstage => context.unstage,
             CommandScope::Commit => context.commit,
@@ -471,6 +479,12 @@ commands! {
     Format => ["ctrl-shift-i"] => Command::Format; "Форматировать файл", Formatting,
     Project => ["alt-1"] in "ArtStorm" => Command::Project; "Переключить панель проекта", Global,
     OpenCommit => ["ctrl-k"] in "ArtStorm && WorkspaceInput && !PickerInput" => Command::OpenCommit; "Git · Подготовить коммит", Project,
+    GitChanges => ["ctrl-alt-g"] in "ArtStorm && WorkspaceInput && !PickerInput" => Command::GitChanges; "Git · Изменения", Project,
+    GitHistory => ["ctrl-alt-h"] in "ArtStorm && WorkspaceInput && !PickerInput" => Command::GitHistory; "Git · История коммитов", Project,
+    GitBranches => ["ctrl-alt-b"] in "ArtStorm && WorkspaceInput && !PickerInput" => Command::GitBranches; "Git · Сравнить ветки", Project,
+    PreviousHunk => ["alt-up"] in "ArtStorm && GitInput" => Command::MoveHunk(-1); "Git · Предыдущий фрагмент", Hunks,
+    NextHunk => ["alt-down"] in "ArtStorm && GitInput" => Command::MoveHunk(1); "Git · Следующий фрагмент", Hunks,
+    ApplyHunk => ["ctrl-alt-enter"] in "ArtStorm && GitInput" => Command::ApplyHunk; "Git · Stage или Unstage выбранного фрагмента", Hunks,
     Stage => ["ctrl-alt-a"] in "ArtStorm && GitInput" => Command::Stage; "Git · Stage файла", Stage,
     Unstage => ["ctrl-alt-u"] in "ArtStorm && GitInput" => Command::Unstage; "Git · Unstage файла", Unstage,
     Commit => ["ctrl-enter"] in "ArtStorm && GitInput" => Command::Commit; "Git · Commit индекса", Commit,
@@ -584,6 +598,9 @@ impl ArtStorm {
             .as_ref()
             .filter(|_| self.bottom_tool == Some(crate::ui::BottomTool::Git));
         CommandContext {
+            hunks: git.is_some_and(|p| {
+                !p.busy() && p.diff.as_ref().is_some_and(|diff| !diff.hunks.is_empty())
+            }),
             stage: git.is_some_and(|p| p.can_update(IndexAction::Stage)),
             unstage: git.is_some_and(|p| p.can_update(IndexAction::Unstage)),
             commit: git.is_some_and(|p| !p.busy() && p.commit_blocker().is_none()),
@@ -709,6 +726,9 @@ impl ArtStorm {
             }
         }
         let surface = self.input_surface();
+        if surface == InputSurface::GitList && self.git_browse_key(command, window, cx) {
+            return;
+        }
         match command {
             Command::Move(Motion::Lines(direction), false) if surface == InputSurface::GitList => {
                 self.move_git_selection(direction, window, cx);
@@ -952,9 +972,28 @@ impl ArtStorm {
             }
             Command::Git => self.toggle_git(window, cx),
             Command::OpenCommit => self.open_commit(window, cx),
-            Command::Stage => self.run_git(Some(IndexAction::Stage), window, cx),
-            Command::Unstage => self.run_git(Some(IndexAction::Unstage), window, cx),
-            Command::Commit => self.run_git(None, window, cx),
+            Command::GitHistory => self.git_view(
+                Some(editor_workspace::git::revisions::View::History),
+                window,
+                cx,
+            ),
+            Command::GitBranches => self.git_view(
+                Some(editor_workspace::git::revisions::View::Branches),
+                window,
+                cx,
+            ),
+            Command::GitChanges => self.git_view(None, window, cx),
+            Command::MoveHunk(step) => self.move_hunk(step, cx),
+            Command::ApplyHunk => {
+                if let Some(index) = self.git.as_ref().and_then(|p| p.hunk) {
+                    self.apply_hunk(index, window, cx);
+                } else {
+                    self.move_hunk(1, cx);
+                }
+            }
+            Command::Stage => self.run_git(Some(IndexAction::Stage), None, window, cx),
+            Command::Unstage => self.run_git(Some(IndexAction::Unstage), None, window, cx),
+            Command::Commit => self.run_git(None, None, window, cx),
             Command::Terminal => self.toggle_terminal(window, cx),
             Command::Runs => self.toggle_runs(window, cx),
             Command::CycleRun(direction) => {
@@ -2083,6 +2122,20 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let editor = InputSurface::Editor(0);
+        assert_eq!(
+            matching_actions(editor, "ctrl-alt-h"),
+            ["artstorm::GitHistory"]
+        );
+        assert_eq!(
+            matching_actions(editor, "ctrl-alt-b"),
+            ["artstorm::GitBranches"]
+        );
+        assert!(matching_actions(InputSurface::Picker, "ctrl-alt-g").is_empty());
+        assert!(matching_actions(editor, "ctrl-alt-enter").is_empty());
+        assert_eq!(
+            matching_actions(InputSurface::GitList, "ctrl-alt-enter"),
+            ["artstorm::ApplyHunk"]
+        );
         assert_eq!(matching_actions(editor, "ctrl-k"), ["artstorm::OpenCommit"]);
         assert!(matching_actions(InputSurface::Picker, "ctrl-k").is_empty());
         assert!(matching_actions(editor, "ctrl-enter").is_empty());

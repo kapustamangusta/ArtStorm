@@ -1,3 +1,5 @@
+mod browser;
+
 use std::{path::PathBuf, sync::Arc};
 
 use editor_workspace::git::{self, Change, Diff, IndexAction, Status};
@@ -7,6 +9,9 @@ use crate::{ArtStorm, editor::InputSurface, find::FieldInput, ui::BottomTool};
 
 #[derive(Default)]
 pub(crate) struct GitPanel {
+    pub browser: Option<browser::Browser>,
+    pub hunk: Option<usize>,
+    pub diff_scroll: gpui::UniformListScrollHandle,
     pub snapshot: Arc<Status>,
     pub focus: Option<InputSurface>,
     pub message: FieldInput,
@@ -39,7 +44,7 @@ impl GitPanel {
     }
 
     pub fn can_update(&self, action: IndexAction) -> bool {
-        if self.busy() || self.diff.is_none() {
+        if self.browser.is_some() || self.busy() || self.diff.is_none() {
             return false;
         }
         let Some(index) = self.selected_index() else {
@@ -53,6 +58,9 @@ impl GitPanel {
     }
 
     pub fn commit_blocker(&self) -> Option<&'static str> {
+        if self.browser.is_some() {
+            return Some("Откройте изменения");
+        }
         self.snapshot.commit_blocker().or_else(|| {
             self.message
                 .document
@@ -88,6 +96,9 @@ impl ArtStorm {
         if self.bottom_tool != Some(BottomTool::Git) {
             self.toggle_git(window, cx);
         }
+        if self.git.as_ref().is_some_and(|p| p.browser.is_some()) {
+            self.git_view(None, window, cx);
+        }
         self.focus_git(InputSurface::GitMessage, window, cx);
     }
 
@@ -109,9 +120,40 @@ impl ArtStorm {
         }
     }
 
+    pub(crate) fn move_hunk(&mut self, step: isize, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.git else { return };
+        let Some(diff) = &panel.diff else { return };
+        if diff.hunks.is_empty() || panel.busy() {
+            return;
+        }
+        let index = match panel.hunk {
+            Some(i) => (i as isize + step).rem_euclid(diff.hunks.len() as isize) as usize,
+            None if step < 0 => diff.hunks.len() - 1,
+            None => 0,
+        };
+        panel.hunk = Some(index);
+        panel
+            .diff_scroll
+            .scroll_to_item(diff.hunks[index].row, gpui::ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    pub(crate) fn apply_hunk(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) {
+        let Some(hunk) = self
+            .git
+            .as_ref()
+            .and_then(|p| p.diff.as_ref())
+            .and_then(|d| d.hunks.get(index))
+        else {
+            return;
+        };
+        self.run_git(Some(hunk.action), Some(index), window, cx);
+    }
+
     pub(crate) fn run_git(
         &mut self,
         action: Option<IndexAction>,
+        hunk: Option<usize>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -122,7 +164,7 @@ impl ArtStorm {
         let (Some(root), Some(panel)) = (self.root.clone(), &mut self.git) else {
             return;
         };
-        if panel.busy() {
+        if panel.busy() || panel.browser.is_some() {
             return;
         }
         let (label, task) = if let Some(action) = action {
@@ -137,9 +179,22 @@ impl ArtStorm {
                 "Unstage"
             };
             (
-                format!("{name} · {}", change.path.display()),
-                cx.background_executor()
-                    .spawn(async move { git::update_index(&root, &change, preview, action) }),
+                format!(
+                    "{name}{} · {}",
+                    if hunk.is_some() {
+                        " фрагмента"
+                    } else {
+                        ""
+                    },
+                    change.path.display()
+                ),
+                cx.background_executor().spawn(async move {
+                    if let Some(index) = hunk {
+                        git::update_hunk(&root, &change, preview, index, action)
+                    } else {
+                        git::update_index(&root, &change, preview, action)
+                    }
+                }),
             )
         } else {
             if let Some(reason) = panel.commit_blocker() {
@@ -198,6 +253,10 @@ impl ArtStorm {
     }
 
     pub fn refresh_git(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.git.as_ref().is_some_and(|p| p.browser.is_some()) {
+            self.load_revisions(false, window, cx);
+            return;
+        }
         let selected = self.active_pane().selected;
         let (Some(root), Some(panel)) = (self.root.clone(), &mut self.git) else {
             return;
@@ -270,11 +329,23 @@ impl ArtStorm {
             .scroll
             .scroll_to_item(index, gpui::ScrollStrategy::Nearest);
         panel.selected = Some(change.path.clone());
-        panel.diff = None;
-        panel.diff_status = "Чтение diff…".to_owned();
         let diff = cx
             .background_executor()
             .spawn(async move { git::diff(&root, &change) });
+        self.load_git_diff(diff, window, cx);
+    }
+
+    fn load_git_diff(
+        &mut self,
+        diff: Task<anyhow::Result<Diff>>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = &mut self.git else { return };
+        panel.diff = None;
+        panel.hunk = None;
+        panel.diff_scroll = Default::default();
+        panel.diff_status = "Чтение diff…".to_owned();
         panel.diff_task = Some(cx.spawn_in(window, async move |view, cx| {
             let result = diff.await;
             let _ = view.update_in(cx, |view, _, cx| {
