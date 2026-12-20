@@ -226,6 +226,9 @@ impl ArtStorm {
         self.dismiss_context_menu(cx);
         self.finish_input_composition(window, cx);
         self.picker = None;
+        if let Some(panel) = &mut self.git {
+            panel.focus = None;
+        }
         if let Some(find) = &mut self.find {
             find.focused = None;
         }

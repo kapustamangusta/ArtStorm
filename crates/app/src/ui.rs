@@ -1,9 +1,11 @@
+mod git;
+
 use std::path::Path;
 
 use editor_language::{HighlightKind, SymbolKind};
 use gpui::{
-    Context, Div, FontWeight, Hsla, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent,
-    PromptLevel, Render, Stateful, Window, div, img, prelude::*, px, relative, rgb, uniform_list,
+    Context, Div, FontWeight, Hsla, MouseButton, MouseDownEvent, PromptLevel, Render, Stateful,
+    Window, div, img, prelude::*, px, relative, rgb, uniform_list,
 };
 
 use crate::{
@@ -405,6 +407,12 @@ impl ArtStorm {
         cx: &mut Context<Self>,
     ) {
         let terminal_focused = self.terminal_focused(window, cx);
+        if self.bottom_tool == Some(BottomTool::Git) {
+            self.finish_input_composition(window, cx);
+            if let Some(panel) = &mut self.git {
+                panel.focus = None;
+            }
+        }
         self.bottom_tool = (self.bottom_tool != Some(tool)).then_some(tool);
         if terminal_focused {
             self.focus.focus(window, cx);
@@ -1400,244 +1408,6 @@ impl ArtStorm {
                                         .child("Показано 100 совпадений. Уточните запрос."),
                                 )
                             }),
-                    ),
-            )
-    }
-
-    fn git_panel(&self, theme: Palette, cx: &mut Context<Self>) -> Div {
-        let panel = self.git.as_ref().unwrap();
-        let rows = panel.changes.iter().enumerate().map(|(index, change)| {
-            let path = change.path.clone();
-            div()
-                .id(("git-change", index))
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .h(px(27.))
-                .flex_none()
-                .cursor_pointer()
-                .hover(move |style| style.bg(theme.hover))
-                .when(panel.selected.as_ref() == Some(&change.path), |row| {
-                    row.bg(theme.selection)
-                })
-                .child(
-                    div()
-                        .w(px(25.))
-                        .flex_none()
-                        .text_color(theme.warning)
-                        .child(change.status.clone()),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .child(change.path.to_string_lossy().into_owned()),
-                )
-                .on_click(
-                    cx.listener(move |view, _, window, cx| {
-                        view.select_git_change(index, window, cx)
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |view, event: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        let Some(root) = &view.root else { return };
-                        let file = root.join(&path);
-                        let items = vec![
-                            MenuItem::new(
-                                "Показать изменения файла",
-                                move |view, window, cx| view.select_git_change(index, window, cx),
-                            ),
-                            MenuItem::copy("Копировать путь", file.to_string_lossy().into_owned()),
-                            MenuItem::new("Открыть файл", move |view, window, cx| {
-                                view.open_file(file, None, window, cx)
-                            }),
-                        ];
-                        view.show_context_menu(event.position, vec![items], cx);
-                    }),
-                )
-        });
-        let entity = cx.entity();
-        let count = panel.diff.as_ref().map_or(0, |diff| diff.lines().count());
-        let widest = panel.diff.as_ref().and_then(|diff| {
-            diff.lines()
-                .enumerate()
-                .max_by_key(|(_, (line, _))| {
-                    line.chars()
-                        .map(|ch| if ch == '\t' { 4 } else { 1 })
-                        .sum::<usize>()
-                })
-                .map(|(index, _)| index)
-        });
-        let diff_rows = uniform_list("git-diff-lines", count, move |range, _, cx| {
-            let Some(diff) = entity
-                .read(cx)
-                .git
-                .as_ref()
-                .and_then(|panel| panel.diff.as_ref())
-            else {
-                return vec![];
-            };
-            diff.lines()
-                .skip(range.start)
-                .take(range.len())
-                .map(|(line, heading)| {
-                    let color = match line.as_bytes().first() {
-                        Some(b'+') => theme.accent,
-                        Some(b'-') => theme.error,
-                        Some(b'@') => theme.warning,
-                        _ if heading => theme.muted,
-                        _ => theme.text,
-                    };
-                    div()
-                        .h(px(19.))
-                        .px_3()
-                        .whitespace_nowrap()
-                        .text_color(color)
-                        .child(line.replace('\t', "    "))
-                })
-                .collect()
-        })
-        .with_width_from_item(widest)
-        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-        .size_full();
-        let note = if self.tab().is_some_and(|tab| tab.file.dirty()) {
-            "Сохраните файл, чтобы увидеть правки вкладки в diff"
-        } else {
-            "Индекс и рабочая копия"
-        };
-        div()
-            .flex()
-            .flex_col()
-            .h(relative(0.35))
-            .flex_shrink_0()
-            .border_t_1()
-            .border_color(theme.border)
-            .bg(theme.sidebar)
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|view, event: &MouseDownEvent, _, cx| {
-                    let mut actions = Vec::new();
-                    if let Some(diff) = view.git.as_ref().and_then(|panel| panel.diff.as_ref()) {
-                        let text = diff
-                            .lines()
-                            .map(|(line, _)| line)
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        actions.push(MenuItem::copy("Копировать показанный diff", text));
-                    }
-                    actions.extend([
-                        MenuItem::new("Обновить статус Git", |view, window, cx| {
-                            view.refresh_git(window, cx)
-                        })
-                        .shortcut(view.shortcut(Command::Index)),
-                        MenuItem::new("Закрыть панель Git", |view, window, cx| {
-                            view.toggle_git(window, cx)
-                        })
-                        .shortcut(view.shortcut(Command::Git)),
-                    ]);
-                    view.show_context_menu(event.position, vec![actions], cx);
-                }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .h(px(34.))
-                    .flex_none()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Git"))
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .text_color(theme.muted)
-                            .child(note),
-                    )
-                    .child(
-                        button(
-                            "refresh-git",
-                            "Обновить",
-                            &self.shortcut(Command::Index),
-                            theme,
-                        )
-                        .on_click(cx.listener(|view, _, window, cx| view.refresh_git(window, cx))),
-                    )
-                    .child(
-                        button("close-git", "×", "", theme).on_click(
-                            cx.listener(|view, _, window, cx| view.toggle_git(window, cx)),
-                        ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        div()
-                            .id("git-changes")
-                            .w(px(249.))
-                            .flex_none()
-                            .flex()
-                            .flex_col()
-                            .overflow_y_scroll()
-                            .border_r_1()
-                            .border_color(theme.border)
-                            .children(rows)
-                            .when(!panel.status.is_empty(), |list| {
-                                list.child(
-                                    div()
-                                        .px_3()
-                                        .py_2()
-                                        .text_color(theme.muted)
-                                        .child(panel.status.clone()),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .bg(theme.editor)
-                            .when(!panel.diff_status.is_empty(), |pane| {
-                                pane.child(
-                                    div()
-                                        .px_3()
-                                        .py_2()
-                                        .text_color(theme.muted)
-                                        .child(panel.diff_status.clone()),
-                                )
-                            })
-                            .when(
-                                panel.diff.as_ref().is_some_and(|diff| diff.truncated),
-                                |pane| {
-                                    pane.child(
-                                        div()
-                                            .px_3()
-                                            .text_color(theme.warning)
-                                            .child("Большой diff показан частично"),
-                                    )
-                                },
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .font_family(if cfg!(windows) {
-                                        "Consolas"
-                                    } else {
-                                        "DejaVu Sans Mono"
-                                    })
-                                    .text_size(px(12.))
-                                    .child(diff_rows),
-                            ),
                     ),
             )
     }

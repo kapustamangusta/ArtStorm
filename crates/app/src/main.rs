@@ -263,6 +263,8 @@ impl ArtStorm {
 
     fn input(&self) -> Option<&Document> {
         match self.input_surface() {
+            InputSurface::GitList => None,
+            InputSurface::GitMessage => Some(&self.git.as_ref()?.message.document),
             InputSurface::Editor(_) => self.tab().map(|tab| &tab.file.document),
             InputSurface::Picker => self
                 .picker
@@ -275,6 +277,8 @@ impl ArtStorm {
 
     fn input_mut(&mut self) -> Option<&mut Document> {
         match self.input_surface() {
+            InputSurface::GitList => None,
+            InputSurface::GitMessage => Some(&mut self.git.as_mut()?.message.document),
             InputSurface::Editor(_) => self.tab_mut().map(|tab| &mut tab.file.document),
             InputSurface::Picker => self
                 .picker
@@ -291,6 +295,10 @@ impl ArtStorm {
     fn input_surface(&self) -> InputSurface {
         if self.picker.is_some() {
             InputSurface::Picker
+        } else if self.bottom_tool == Some(ui::BottomTool::Git)
+            && let Some(surface) = self.git.as_ref().and_then(|git| git.focus)
+        {
+            surface
         } else if let Some(field) = self.find.as_ref().and_then(|find| find.focused) {
             InputSurface::Find(field)
         } else {

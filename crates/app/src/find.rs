@@ -16,6 +16,12 @@ pub(crate) struct FieldInput {
     pub layout: Option<EditorLayout>,
 }
 
+impl Default for FieldInput {
+    fn default() -> Self {
+        Self::new("")
+    }
+}
+
 impl FieldInput {
     fn new(text: &str) -> Self {
         Self {
@@ -217,6 +223,9 @@ impl ArtStorm {
     ) {
         self.finish_input_composition(window, cx);
         let Some(bar) = &mut self.find else { return };
+        if let Some(panel) = &mut self.git {
+            panel.focus = None;
+        }
         bar.focused = Some(field);
         let document = &mut bar.field_mut(field).document;
         document.select(Selection {

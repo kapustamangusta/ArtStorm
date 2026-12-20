@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use editor_core::{Cursor, Document, Selection};
 use editor_language::{BlockRange, Highlight, Language, lsp};
-use editor_workspace::normalize;
+use editor_workspace::{git::IndexAction, normalize};
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Div, ElementInputHandler,
     EntityInputHandler, Font, HitboxBehavior, Hsla, KeyBinding, MouseButton, MouseDownEvent,
@@ -26,11 +26,14 @@ pub(crate) enum InputSurface {
     Editor(PaneId),
     Picker,
     Find(FindField),
+    GitList,
+    GitMessage,
 }
 
 impl InputSurface {
     pub(crate) fn key_context(self) -> &'static str {
         match self {
+            Self::GitList | Self::GitMessage => "ArtStorm WorkspaceInput GitInput",
             Self::Find(_) => "ArtStorm WorkspaceInput FindInput",
             Self::Editor(_) => "ArtStorm WorkspaceInput EditorInput",
             Self::Picker => "ArtStorm WorkspaceInput PickerInput",
@@ -262,6 +265,10 @@ pub(crate) enum Command {
     Format,
     Project,
     Git,
+    OpenCommit,
+    Stage,
+    Unstage,
+    Commit,
     Terminal,
     Runs,
     CycleRun(isize),
@@ -305,6 +312,9 @@ pub(crate) enum Command {
 #[derive(Clone, Copy)]
 enum CommandScope {
     Global,
+    Stage,
+    Unstage,
+    Commit,
     File,
     Syntax,
     LanguageServer,
@@ -325,6 +335,9 @@ enum CommandScope {
 
 #[derive(Default)]
 struct CommandContext {
+    stage: bool,
+    unstage: bool,
+    commit: bool,
     file: bool,
     language: Option<Language>,
     server: bool,
@@ -353,6 +366,9 @@ impl PaletteCommand {
     fn is_available(&self, context: &CommandContext) -> bool {
         match self.scope {
             CommandScope::Global => true,
+            CommandScope::Stage => context.stage,
+            CommandScope::Unstage => context.unstage,
+            CommandScope::Commit => context.commit,
             CommandScope::File => context.file,
             CommandScope::Syntax => context.language.is_some(),
             CommandScope::LanguageServer => context.server,
@@ -454,6 +470,10 @@ commands! {
     ReplaceInFile => ["ctrl-h"] => Command::ReplaceInFile; "Поиск и замена в текущем файле", File,
     Format => ["ctrl-shift-i"] => Command::Format; "Форматировать файл", Formatting,
     Project => ["alt-1"] in "ArtStorm" => Command::Project; "Переключить панель проекта", Global,
+    OpenCommit => ["ctrl-k"] in "ArtStorm && WorkspaceInput && !PickerInput" => Command::OpenCommit; "Git · Подготовить коммит", Project,
+    Stage => ["ctrl-alt-a"] in "ArtStorm && GitInput" => Command::Stage; "Git · Stage файла", Stage,
+    Unstage => ["ctrl-alt-u"] in "ArtStorm && GitInput" => Command::Unstage; "Git · Unstage файла", Unstage,
+    Commit => ["ctrl-enter"] in "ArtStorm && GitInput" => Command::Commit; "Git · Commit индекса", Commit,
     Git => ["ctrl-shift-g"] in "ArtStorm" => Command::Git; "Переключить панель Git", Project,
     Terminal => ["ctrl-shift-j"] in "ArtStorm" => Command::Terminal; "Переключить встроенный терминал", Project,
     Runs => ["ctrl-shift-u"] in "ArtStorm" => Command::Runs; "Переключить панель запусков", Global,
@@ -465,7 +485,7 @@ commands! {
     NewNodeConfiguration => [] in "ArtStorm" => Command::NewNodeConfiguration; "Создать конфигурацию отладки Node.js", Project,
     EditNodeConfiguration => ["f4"] in "ArtStorm && PickerInput" => Command::EditNodeConfiguration,
     LocalEnvironment => [] in "ArtStorm" => Command::LocalEnvironment; "Локальные переменные окружения конфигурации", Project,
-    PreviousField => ["shift-tab"] in "ArtStorm && PickerInput" => Command::PreviousField,
+    PreviousField => ["shift-tab"] in "ArtStorm && (PickerInput || GitInput)" => Command::PreviousField,
     RunConfiguration => [] in "ArtStorm" => Command::RunConfiguration; "Запустить выбранную конфигурацию", Project,
     RunNpmScript => [] in "ArtStorm" => Command::RunNpmScript; "Запустить npm-скрипт", Project,
     StopNpmScript => [] in "ArtStorm" => Command::StopNpmScript; "Остановить npm-скрипт", RunningNpm,
@@ -559,7 +579,14 @@ impl ArtStorm {
     fn command_context(&self) -> CommandContext {
         let tab = self.tab();
         let capabilities = tab.and_then(|tab| self.language_session(tab)?.capabilities);
+        let git = self
+            .git
+            .as_ref()
+            .filter(|_| self.bottom_tool == Some(crate::ui::BottomTool::Git));
         CommandContext {
+            stage: git.is_some_and(|p| p.can_update(IndexAction::Stage)),
+            unstage: git.is_some_and(|p| p.can_update(IndexAction::Unstage)),
+            commit: git.is_some_and(|p| !p.busy() && p.commit_blocker().is_none()),
             file: tab.is_some(),
             language: tab.and_then(|tab| tab.language),
             server: tab.is_some_and(|tab| tab.server_key.is_some()),
@@ -683,6 +710,28 @@ impl ArtStorm {
         }
         let surface = self.input_surface();
         match command {
+            Command::Move(Motion::Lines(direction), false) if surface == InputSurface::GitList => {
+                self.move_git_selection(direction, window, cx);
+            }
+            Command::Tab | Command::PreviousField
+                if matches!(surface, InputSurface::GitList | InputSurface::GitMessage) =>
+            {
+                self.focus_git(
+                    if surface == InputSurface::GitList {
+                        InputSurface::GitMessage
+                    } else {
+                        InputSurface::GitList
+                    },
+                    window,
+                    cx,
+                );
+            }
+            Command::Enter if surface == InputSurface::GitList => {
+                self.focus_git(InputSurface::GitMessage, window, cx);
+            }
+            Command::Enter if surface == InputSurface::GitMessage => {
+                self.paste_text("\n", window, cx);
+            }
             Command::Move(Motion::Lines(direction), false)
                 if self.picker.is_some() || self.suggestions.is_some() =>
             {
@@ -825,6 +874,11 @@ impl ArtStorm {
                     self.input_changed(window, cx);
                     return;
                 }
+                if matches!(surface, InputSurface::GitList | InputSurface::GitMessage) {
+                    self.release_input(window, cx);
+                    cx.notify();
+                    return;
+                }
                 let dismissing_suggestions = self.suggestions.take().is_some();
                 if !self.close_picker(window, cx) {
                     if !self.close_find(window, cx)
@@ -897,6 +951,10 @@ impl ArtStorm {
                 cx.notify();
             }
             Command::Git => self.toggle_git(window, cx),
+            Command::OpenCommit => self.open_commit(window, cx),
+            Command::Stage => self.run_git(Some(IndexAction::Stage), window, cx),
+            Command::Unstage => self.run_git(Some(IndexAction::Unstage), window, cx),
+            Command::Commit => self.run_git(None, window, cx),
             Command::Terminal => self.toggle_terminal(window, cx),
             Command::Runs => self.toggle_runs(window, cx),
             Command::CycleRun(direction) => {
@@ -1186,7 +1244,9 @@ impl ArtStorm {
             InputSurface::Editor(_) => self.document_changed(window, cx),
             InputSurface::Picker => self.search_picker(window, cx),
             InputSurface::Find(FindField::Query) => self.refresh_find(window, cx),
-            InputSurface::Find(FindField::Replacement) => {}
+            InputSurface::Find(FindField::Replacement)
+            | InputSurface::GitMessage
+            | InputSurface::GitList => {}
         }
         cx.notify();
     }
@@ -1216,8 +1276,12 @@ impl ArtStorm {
                 .picker_layout
                 .as_ref()
                 .filter(|layout| layout.version == self.picker.as_ref().unwrap().input().version()),
-            InputSurface::Find(field) => {
-                let field = self.find.as_ref()?.field(field);
+            InputSurface::GitList => None,
+            InputSurface::GitMessage | InputSurface::Find(_) => {
+                let field = match surface {
+                    InputSurface::Find(field) => self.find.as_ref()?.field(field),
+                    _ => &self.git.as_ref()?.message,
+                };
                 field
                     .layout
                     .as_ref()
@@ -1277,6 +1341,9 @@ impl ArtStorm {
                     InputSurface::Find(field) => Some(field),
                     _ => None,
                 };
+            }
+            if let Some(panel) = &mut self.git {
+                panel.focus = (surface == InputSurface::GitMessage).then_some(surface);
             }
             self.suggestions = None;
             cx.notify();
@@ -1489,6 +1556,12 @@ impl ArtStorm {
                     );
                     paint_view.update(cx, |view, _| match surface {
                         InputSurface::Picker => view.picker_layout = Some(layout),
+                        InputSurface::GitList => {}
+                        InputSurface::GitMessage => {
+                            if let Some(panel) = &mut view.git {
+                                panel.message.layout = Some(layout);
+                            }
+                        }
                         InputSurface::Find(field) => {
                             if let Some(find) = &mut view.find {
                                 find.field_mut(field).layout = Some(layout);
@@ -1562,7 +1635,9 @@ impl ArtStorm {
                 .and_then(|picker| picker.local_form.as_ref())
                 .is_some_and(|form| !form.reveal);
         let font_size = if single_line { 14.0 } else { self.font_size };
-        let row_height = if single_line {
+        let row_height = if surface == InputSurface::GitMessage {
+            px(21.)
+        } else if single_line {
             bounds.size.height.max(px(24.0))
         } else {
             px(font_size + 8.0)
@@ -1616,16 +1691,23 @@ impl ArtStorm {
                     &[][..],
                     Vec::new(),
                 ),
-                InputSurface::Find(field) => (
-                    &self.find.as_ref()?.field(field).document,
-                    self.find.as_ref()?.field(field).document.selections(),
-                    None,
-                    &mut field_viewport,
-                    &[][..],
-                    &[][..],
-                    &[][..],
-                    Vec::new(),
-                ),
+                InputSurface::GitList => return None,
+                InputSurface::GitMessage | InputSurface::Find(_) => {
+                    let field = match surface {
+                        InputSurface::Find(field) => self.find.as_ref()?.field(field),
+                        _ => &self.git.as_ref()?.message,
+                    };
+                    (
+                        &field.document,
+                        field.document.selections(),
+                        None,
+                        &mut field_viewport,
+                        &[][..],
+                        &[][..],
+                        &[][..],
+                        Vec::new(),
+                    )
+                }
                 InputSurface::Editor(pane) => {
                     let editor = self.panes.iter_mut().find(|editor| editor.id == pane)?;
                     let view = editor.selected_view_mut()?;
@@ -1985,9 +2067,10 @@ mod tests {
 
     #[test]
     fn remapped_shortcuts_resolve_in_the_original_context() {
-        let configured: Keymap =
-            serde_json::from_str(r#"{"Save":["alt-s"],"Undo":[],"ToggleFold":["ctrl-alt-f"]}"#)
-                .unwrap();
+        let configured: Keymap = serde_json::from_str(
+            r#"{"Save":["alt-s"],"Undo":[],"ToggleFold":["ctrl-alt-f"],"Unstage":["alt-u"]}"#,
+        )
+        .unwrap();
         let bindings = gpui::Keymap::new(key_bindings(&configured));
         let matching_actions = |surface: InputSurface, key: &str| {
             let stroke = gpui::Keystroke::parse(key).unwrap();
@@ -2000,6 +2083,23 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let editor = InputSurface::Editor(0);
+        assert_eq!(matching_actions(editor, "ctrl-k"), ["artstorm::OpenCommit"]);
+        assert!(matching_actions(InputSurface::Picker, "ctrl-k").is_empty());
+        assert!(matching_actions(editor, "ctrl-enter").is_empty());
+        assert_eq!(
+            matching_actions(InputSurface::GitMessage, "ctrl-enter"),
+            ["artstorm::Commit"]
+        );
+        assert_eq!(
+            matching_actions(InputSurface::GitList, "ctrl-alt-a"),
+            ["artstorm::Stage"]
+        );
+        assert!(matching_actions(InputSurface::GitList, "ctrl-alt-u").is_empty());
+        assert_eq!(
+            matching_actions(InputSurface::GitList, "alt-u"),
+            ["artstorm::Unstage"]
+        );
+        assert!(matching_actions(InputSurface::Picker, "alt-u").is_empty());
         assert_eq!(matching_actions(editor, "alt-s"), ["artstorm::Save"]);
         assert_eq!(matching_actions(editor, "ctrl-shift-u"), ["artstorm::Runs"]);
         assert_eq!(

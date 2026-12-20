@@ -300,6 +300,7 @@ impl ArtStorm {
                 ));
                 groups.push(self.menu_commands(&[Save, Diagnostics], false));
             }
+            InputSurface::GitMessage | InputSurface::GitList => {}
             InputSurface::Find(_) => groups.push(self.find_menu_actions()),
             InputSurface::Picker => groups.push(self.picker_menu_actions()),
         }
