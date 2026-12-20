@@ -26,9 +26,15 @@ pub(crate) struct Decisions {
 
 impl GitPanel {
     pub fn field(&self) -> &FieldInput {
+        if self.pulls.active {
+            return &self.pulls.draft;
+        }
         self.branches.as_ref().map_or(&self.message, |p| &p.name)
     }
     pub fn field_mut(&mut self) -> &mut FieldInput {
+        if self.pulls.active {
+            return &mut self.pulls.draft;
+        }
         self.branches
             .as_mut()
             .map_or(&mut self.message, |p| &mut p.name)
@@ -62,6 +68,7 @@ impl ArtStorm {
         if panel.operation.is_some() {
             return;
         }
+        panel.pulls.active = false;
         panel.browser = None;
         panel.diff = None;
         panel.diff_task = None;

@@ -210,7 +210,11 @@ impl ArtStorm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.git.as_ref().is_some_and(|p| p.writing) {
+        if self
+            .git
+            .as_ref()
+            .is_some_and(|p| p.writing || p.posting_comment())
+        {
             self.report("Дождитесь завершения операции Git", cx);
             return;
         }
@@ -717,7 +721,10 @@ impl ArtStorm {
                         };
                         view.report(message, cx);
                         view.checkpoint(id, window, cx);
-                        view.refresh_git(window, cx);
+                        // Local saves do not change GitHub's review or the selected diff.
+                        if !view.git.as_ref().is_some_and(|g| g.pulls.active) {
+                            view.refresh_git(window, cx);
+                        }
                         if run_config_saved {
                             view.update_run_configurations(None, window, cx);
                         }

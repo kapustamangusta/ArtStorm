@@ -3,6 +3,7 @@ use editor_workspace::git::{IndexAction, revisions::View};
 mod branches;
 mod browser;
 mod conflicts;
+mod pulls;
 use gpui::{
     Context, Div, FontWeight, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, div,
     prelude::*, px, relative, uniform_list,
@@ -12,6 +13,9 @@ impl ArtStorm {
     pub(super) fn git_panel(&self, theme: Palette, cx: &mut Context<Self>) -> Div {
         let panel = self.git.as_ref().unwrap();
         let container = self.git_container(theme, cx);
+        if panel.pulls.active {
+            return container.child(self.pulls_panel(theme, cx));
+        }
         if panel.branches.is_some() {
             return container.child(self.branch_panel(theme, cx));
         }
@@ -311,7 +315,9 @@ impl ArtStorm {
     fn git_container(&self, theme: Palette, cx: &mut Context<Self>) -> Div {
         let panel = self.git.as_ref().unwrap();
         let repo = &panel.snapshot.repository;
-        let note = if panel.branches.is_some() || panel.browser.is_some() {
+        let note = if panel.pulls.active {
+            panel.pulls.repo.clone()
+        } else if panel.branches.is_some() || panel.browser.is_some() {
             self.root.as_deref().map(basename).unwrap_or_default()
         } else if repo.as_os_str().is_empty() || panel.busy() && !panel.status.is_empty() {
             panel.status.clone()
@@ -332,7 +338,7 @@ impl ArtStorm {
         div()
             .flex()
             .flex_col()
-            .h(relative(0.46))
+            .h(relative(if panel.pulls.active { 0.64 } else { 0.46 }))
             .min_h(px(205.))
             .flex_shrink_0()
             .border_t_1()
@@ -352,7 +358,10 @@ impl ArtStorm {
                                 format!("{}\n{}", row.name, row.description),
                             ));
                         }
-                        if !panel.output.is_empty() && panel.browser.is_none() {
+                        if !panel.output.is_empty()
+                            && panel.browser.is_none()
+                            && !panel.pulls.active
+                        {
                             actions
                                 .push(MenuItem::copy("Копировать вывод Git", panel.output.clone()));
                         }
@@ -398,6 +407,7 @@ impl ArtStorm {
                         [
                             ("git-changes-tab", "Изменения", None, Command::GitChanges),
                             ("git-manage-tab", "Ветки", None, Command::ManageBranches),
+                            ("git-pulls-tab", "PR", None, Command::PullRequests),
                             (
                                 "git-history-tab",
                                 "История",
@@ -414,10 +424,13 @@ impl ArtStorm {
                         .map(|(id, label, view, command)| {
                             button(id, label, "", theme)
                                 .when(
-                                    if panel.branches.is_some() {
+                                    if panel.pulls.active {
+                                        command == Command::PullRequests
+                                    } else if panel.branches.is_some() {
                                         command == Command::ManageBranches
                                     } else {
                                         command != Command::ManageBranches
+                                            && command != Command::PullRequests
                                             && panel.browser.as_ref().map(|b| b.view) == view
                                     },
                                     |tab| tab.bg(theme.selection).text_color(theme.accent),
@@ -436,6 +449,7 @@ impl ArtStorm {
                     )
                     .when(
                         panel.browser.is_none()
+                            && !panel.pulls.active
                             && panel.branches.is_none()
                             && panel.conflict().is_none(),
                         |bar| {

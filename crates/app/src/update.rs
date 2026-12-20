@@ -105,15 +105,9 @@ fn check() -> Result<Option<Update>> {
     newer_release(&json, &installed, package)
 }
 
-fn fetch(
-    url: &str,
-    accept: &str,
-    timeout: &str,
-    limit: u64,
-    output: &mut impl Write,
-) -> Result<u64> {
+pub(crate) fn system_curl() -> Result<Command> {
     #[cfg(windows)]
-    let mut command = {
+    let command = {
         use std::{os::windows::process::CommandExt, path::PathBuf};
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -123,8 +117,18 @@ fn fetch(
         command
     };
     #[cfg(target_os = "linux")]
-    let mut command = Command::new("/usr/bin/curl");
-    let mut child = command
+    let command = Command::new("/usr/bin/curl");
+    Ok(command)
+}
+
+fn fetch(
+    url: &str,
+    accept: &str,
+    timeout: &str,
+    limit: u64,
+    output: &mut impl Write,
+) -> Result<u64> {
+    let mut child = system_curl()?
         .args([
             "--disable",
             "--fail",

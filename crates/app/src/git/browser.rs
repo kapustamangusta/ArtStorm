@@ -62,6 +62,7 @@ impl ArtStorm {
         if panel.operation.is_some() {
             return;
         }
+        panel.pulls.active = false;
         panel.branches = None;
         panel.status_task = None;
         panel.diff_task = None;

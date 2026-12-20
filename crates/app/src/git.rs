@@ -1,5 +1,6 @@
 mod browser;
 mod operations;
+pub(crate) mod pulls;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -10,6 +11,7 @@ use crate::{ArtStorm, editor::InputSurface, find::FieldInput, ui::BottomTool};
 
 #[derive(Default)]
 pub(crate) struct GitPanel {
+    pub pulls: pulls::Panel,
     pub branches: Option<operations::BranchPanel>,
     pub decisions: operations::Decisions,
     drafts: std::collections::HashMap<PathBuf, (u64, operations::Decisions)>,
@@ -33,6 +35,10 @@ pub(crate) struct GitPanel {
 }
 
 impl GitPanel {
+    pub fn posting_comment(&self) -> bool {
+        self.pulls.active && self.operation.is_some()
+    }
+
     pub fn changes(&self) -> &[Change] {
         &self.snapshot.changes
     }
@@ -53,7 +59,12 @@ impl GitPanel {
     }
 
     pub fn can_update(&self, action: IndexAction) -> bool {
-        if self.branches.is_some() || self.browser.is_some() || self.busy() || self.diff.is_none() {
+        if self.pulls.active
+            || self.branches.is_some()
+            || self.browser.is_some()
+            || self.busy()
+            || self.diff.is_none()
+        {
             return false;
         }
         let Some(index) = self.selected_index() else {
@@ -67,7 +78,7 @@ impl GitPanel {
     }
 
     pub fn commit_blocker(&self) -> Option<&'static str> {
-        if self.branches.is_some() || self.browser.is_some() {
+        if self.pulls.active || self.branches.is_some() || self.browser.is_some() {
             return Some("Откройте изменения");
         }
         self.snapshot.commit_blocker().or_else(|| {
@@ -114,7 +125,7 @@ impl ArtStorm {
         if self
             .git
             .as_ref()
-            .is_some_and(|p| p.browser.is_some() || p.branches.is_some())
+            .is_some_and(|p| p.pulls.active || p.browser.is_some() || p.branches.is_some())
         {
             self.git_view(None, window, cx);
         }
@@ -183,7 +194,8 @@ impl ArtStorm {
         let (Some(root), Some(panel)) = (self.root.clone(), &mut self.git) else {
             return;
         };
-        if panel.busy() || panel.browser.is_some() || panel.branches.is_some() {
+        if panel.busy() || panel.pulls.active || panel.browser.is_some() || panel.branches.is_some()
+        {
             return;
         }
         let (label, task) = if let Some(action) = action {
@@ -272,6 +284,12 @@ impl ArtStorm {
     }
 
     pub fn refresh_git(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.git.as_ref().is_some_and(|p| p.pulls.active) {
+            if self.bottom_tool == Some(BottomTool::Git) {
+                self.refresh_pulls(window, cx);
+            }
+            return;
+        }
         if self.git.as_ref().is_some_and(|p| p.branches.is_some()) {
             self.load_branches(None, window, cx);
             return;

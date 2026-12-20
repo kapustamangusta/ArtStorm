@@ -276,6 +276,7 @@ pub(crate) enum Command {
     GitHistory,
     GitBranches,
     GitChanges,
+    PullRequests,
     ManageBranches,
     Branch(BranchOp),
     ResolveBlock(Choice),
@@ -496,6 +497,7 @@ commands! {
     Project => ["alt-1"] in "ArtStorm" => Command::Project; "Переключить панель проекта", Global,
     OpenCommit => ["ctrl-k"] in "ArtStorm && WorkspaceInput && !PickerInput" => Command::OpenCommit; "Git · Подготовить коммит", Project,
     ManageBranches => ["ctrl-alt-v"] in "ArtStorm && WorkspaceInput && !PickerInput" => Command::ManageBranches; "Git · Управление ветками", Project,
+    PullRequests => ["ctrl-alt-p"] in "ArtStorm && WorkspaceInput && !PickerInput" => Command::PullRequests; "Git · Pull Requests GitHub", Project,
     GitPush => ["ctrl-shift-k"] in "ArtStorm && WorkspaceInput && !PickerInput" => Command::Branch(BranchOp::Push); "Git · Push текущей ветки", Project,
     GitPull => ["ctrl-t"] in "ArtStorm && WorkspaceInput && !PickerInput" => Command::Branch(BranchOp::Pull); "Git · Pull текущей ветки", Project,
     GitFetch => [] => Command::Branch(BranchOp::Fetch); "Git · Fetch", Project,
@@ -760,7 +762,7 @@ impl ArtStorm {
         }
         let surface = self.input_surface();
         if matches!(surface, InputSurface::GitList | InputSurface::GitMessage)
-            && self.branch_key(command, window, cx)
+            && (self.pull_key(command, window, cx) || self.branch_key(command, window, cx))
         {
             return;
         }
@@ -1021,6 +1023,7 @@ impl ArtStorm {
                 cx,
             ),
             Command::ManageBranches => self.show_branches(None, window, cx),
+            Command::PullRequests => self.show_pulls(window, cx),
             Command::Branch(kind) => self.branch_action(kind, window, cx),
             Command::ResolveBlock(choice) => self.choose_block(choice, cx),
             Command::GitChanges => self.git_view(None, window, cx),
@@ -2201,6 +2204,7 @@ mod tests {
         );
         for (key, action) in [
             ("ctrl-alt-v", "artstorm::ManageBranches"),
+            ("ctrl-alt-p", "artstorm::PullRequests"),
             ("ctrl-shift-k", "artstorm::GitPush"),
             ("ctrl-t", "artstorm::GitPull"),
         ] {
